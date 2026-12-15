@@ -169,25 +169,39 @@ func TestMaybeInjectSoftDeadlineWarning_LowRemainingFiresOnce(t *testing.T) {
 // the pure decision function makes it directly testable instead.
 func TestUpdateSameToolFailStreak(t *testing.T) {
 	t.Run("consecutive failures of the same tool increment the streak", func(t *testing.T) {
-		// Reproduces the actual 2026-07-06 incident sequence: two
-		// differently-worded "browser-use --doctor" calls, both
-		// failing. Arguments differ (one has an export PATH prefix)
-		// but the tool name is the same both times — this is exactly
-		// the pattern the old byte-identical-args loop detector missed.
 		s := sameToolFailStreakState{}
-		s = updateSameToolFailStreak(s, "exec", true, "exit status 127: browser-use not found")
-		if s.streak != 1 || s.lastFailedTool != "exec" {
-			t.Fatalf("after 1st failure: got streak=%d tool=%q, want streak=1 tool=%q", s.streak, s.lastFailedTool, "exec")
+		s = updateSameToolFailStreak(s, "web_fetch", true, "HTTP 502")
+		if s.streak != 1 || s.lastFailedTool != "web_fetch" {
+			t.Fatalf("after 1st failure: got streak=%d tool=%q, want streak=1 tool=%q", s.streak, s.lastFailedTool, "web_fetch")
 		}
-		s = updateSameToolFailStreak(s, "exec", true, "FAIL chrome running / FAIL daemon alive")
-		if s.streak != 2 {
-			t.Fatalf("after 2nd failure of the same tool (different args): got streak=%d, want 2", s.streak)
+		s = updateSameToolFailStreak(s, "web_fetch", true, "HTTP 503")
+		s = updateSameToolFailStreak(s, "web_fetch", true, "HTTP 504")
+		if s.streak != 3 {
+			t.Fatalf("after 3rd failure of the same tool (different args): got streak=%d, want 3", s.streak)
 		}
-		if s.lastFailureText != "FAIL chrome running / FAIL daemon alive" {
+		if s.lastFailureText != "HTTP 504" {
 			t.Errorf("lastFailureText should track the most recent failure, got %q", s.lastFailureText)
 		}
-		if s.streak < sameToolFailStreakLimit {
-			t.Errorf("streak=%d should already meet sameToolFailStreakLimit=%d after 2 failures — this is the case that should have converged before the 300s wall in the real incident", s.streak, sameToolFailStreakLimit)
+		if s.streak < failStreakLimitForTool("web_fetch") {
+			t.Errorf("streak=%d should meet failStreakLimitForTool(web_fetch)=%d", s.streak, failStreakLimitForTool("web_fetch"))
+		}
+	})
+
+	t.Run("shell tools tolerate debugging errors before converging", func(t *testing.T) {
+		// Setting up an unfamiliar container (e.g. Alpine: python3 missing ->
+		// apt-get missing -> apk add) routinely hits 2-3 non-zero exits in a
+		// row without being stuck. Shell tools must not strip all tools at 2.
+		if failStreakLimitForTool("exec") <= 2 {
+			t.Fatalf("exec streak limit = %d, want > 2", failStreakLimitForTool("exec"))
+		}
+		if failStreakLimitForTool("exec") != shellToolFailStreakLimit {
+			t.Fatalf("exec streak limit = %d, want %d", failStreakLimitForTool("exec"), shellToolFailStreakLimit)
+		}
+		if failStreakLimitForTool("host_exec") != shellToolFailStreakLimit {
+			t.Fatalf("host_exec streak limit = %d, want %d", failStreakLimitForTool("host_exec"), shellToolFailStreakLimit)
+		}
+		if failStreakLimitForTool("web_fetch") != sameToolFailStreakLimit {
+			t.Fatalf("web_fetch streak limit = %d, want %d", failStreakLimitForTool("web_fetch"), sameToolFailStreakLimit)
 		}
 	})
 
@@ -229,7 +243,6 @@ func TestUpdateSameToolFailStreak(t *testing.T) {
 		}
 	})
 }
-
 
 // The tool-call budget is the limit that actually fires in practice, yet
 // it warned nobody until now — only the wall-clock budget did. A turn
@@ -326,36 +339,32 @@ func TestCapReachedNudgeDemandsHonestyAboutTruncation(t *testing.T) {
 	}
 }
 
-// The checklist is rendered beside the answer, so the two must not
-// contradict each other. A turn that firefights a mid-turn failure and
-// never returns to todo.md ends with a reply saying "all done" next to a
-// panel reading 1/5, and nothing tells the user which is true.
-func TestUncheckedTodoItemsParsesTheUIConvention(t *testing.T) {
-	body := `- [x] 1. 创建新 agent (anthropic-art)
-- [ ] 2. 为新 agent 配置模型
-Some prose that is not a checkbox.
-  - [ ] 3. 安装 skill
-- [X] 4. 写入 IDENTITY.md
-- [ ]
-`
-	got := uncheckedTodoItems(body)
-	if len(got) != 2 {
-		t.Fatalf("expected 2 unchecked items, got %d: %v", len(got), got)
+func TestLooksLikeUnfinishedHandoff(t *testing.T) {
+	positives := []string{
+		"accent, cream text #F5F3EF and muted #8A8F98.\n\nNow building the frames.",
+		"还没——环境刚搭好（宿主是 Alpine，我把 python3 + ffmpeg 装上了），现在开始渲染。给我几分钟。",
+		"好的，正在生成视频，完成后告诉你。",
+		"Got the environment ready. Give me a few minutes while I render the video.",
+		"Let me start building the script and running the render.",
 	}
-	if got[0] != "2. 为新 agent 配置模型" || got[1] != "3. 安装 skill" {
-		t.Errorf("unexpected items: %v", got)
-	}
-	// Uppercase [X] counts as done, matching the panel's parser.
-	for _, item := range got {
-		if strings.Contains(item, "IDENTITY") {
-			t.Errorf("[X] should count as completed: %v", got)
+	for _, s := range positives {
+		if !looksLikeUnfinishedHandoff(s) {
+			t.Errorf("looksLikeUnfinishedHandoff(%q) = false, want true", s)
 		}
 	}
-	if items := uncheckedTodoItems("- [x] all done\n"); len(items) != 0 {
-		t.Errorf("a fully checked list has nothing pending, got %v", items)
+
+	negatives := []string{
+		"Done! Here is the rendered video: [download](/workspace/out.mp4)",
+		"环境搭好了，你要 1080p 还是 720p？",
+		"Should I start rendering now?",
+		"Here is the script:\n```python\nprint('now building')\n```",
+		"任务已完成，共生成 120 帧并合成了视频。",
+		"I couldn't install ffmpeg because the container has no network access.",
 	}
-	if items := uncheckedTodoItems("no checkboxes here"); len(items) != 0 {
-		t.Errorf("prose is not a checklist, got %v", items)
+	for _, s := range negatives {
+		if looksLikeUnfinishedHandoff(s) {
+			t.Errorf("looksLikeUnfinishedHandoff(%q) = true, want false", s)
+		}
 	}
 }
 

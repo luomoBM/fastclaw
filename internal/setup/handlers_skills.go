@@ -15,6 +15,12 @@ import (
 // --- Skills ---
 
 func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
+	// ?scope=user: the skills the caller's conversations use (see
+	// listUserScopeSkills), end users included.
+	if r.URL.Query().Get("scope") == "user" {
+		s.listUserScopeSkills(w, r)
+		return
+	}
 	homeDir, err := config.HomeDir()
 	if err != nil {
 		jsonResponse(w, http.StatusOK, []any{})
@@ -43,14 +49,28 @@ func (s *Server) handleListSkills(w http.ResponseWriter, r *http.Request) {
 	jsonResponse(w, http.StatusOK, out)
 }
 
+// handleDeleteSkill removes a global skill (platform admin) or, with
+// ?scope=user, one of the caller's own skills.
 func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	homeDir, err := config.HomeDir()
+	if name == "" || sanitizeSkillName(name) != name {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid skill name"})
+		return
+	}
+	if r.URL.Query().Get("scope") == "user" && isEndUserCaller(r) {
+		s.handleDeleteMySkill(w, r)
+		return
+	}
+	target, ok := s.skillInstallTarget(w, r, "", r.URL.Query().Get("scope") == "user")
+	if !ok {
+		return
+	}
+	dir, err := target.dir(r)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	skillPath := filepath.Join(homeDir, "skills", name)
+	skillPath := filepath.Join(dir, name)
 	if err := os.RemoveAll(skillPath); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -60,8 +80,8 @@ func (s *Server) handleDeleteSkill(w http.ResponseWriter, r *http.Request) {
 	// copy is gone already and a stale remote copy will just re-appear
 	// next reload (annoying but not dangerous).
 	if s.workspaceStore != nil {
-		if derr := skills.DeleteSkillUp(r.Context(), s.workspaceStore, skills.GlobalSkillOwner, name); derr != nil {
-			slog.Warn("failed to remove global skill from object store", "skill", name, "error", derr)
+		if derr := skills.DeleteSkillUp(r.Context(), s.workspaceStore, target.storeOwner(), name); derr != nil {
+			slog.Warn("failed to remove skill from object store", "owner", target.storeOwner(), "skill", name, "error", derr)
 		}
 	}
 	jsonResponse(w, http.StatusOK, map[string]any{"ok": true})
@@ -98,6 +118,11 @@ func (s *Server) handleListAgentSkills(w http.ResponseWriter, r *http.Request) {
 		jsonResponse(w, http.StatusOK, []any{})
 		return
 	}
+	for _, e := range out {
+		if name, _ := e["name"].(string); isCreatorSkill(skillsDir, name) {
+			e["creator"] = true
+		}
+	}
 	jsonResponse(w, http.StatusOK, out)
 }
 
@@ -109,39 +134,47 @@ func (s *Server) handleListAgentSkills(w http.ResponseWriter, r *http.Request) {
 // the agent-scoped one falling back to "first non-# line" which then
 // surfaced the literal `---` frontmatter delimiter as the description.
 func scanSkillsDir(dir string) []map[string]any {
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil
+	}
+	defer dirRoot.Close()
+
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
 	var out []map[string]any
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		name := entry.Name()
-		skillPath := filepath.Join(dir, name, "SKILL.md")
+		relSkillMD := filepath.Join(name, "SKILL.md")
 		desc := ""
 		var envSpec []agent.SkillEnvSpec
-		if data, readErr := os.ReadFile(skillPath); readErr == nil {
-			fm, body := agent.SplitSkillFrontmatter(data)
-			if fm != nil {
-				if fm.Description != "" {
-					desc = fm.Description
+		if info, lerr := dirRoot.Lstat(relSkillMD); lerr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+			if data, readErr := dirRoot.ReadFile(relSkillMD); readErr == nil {
+				fm, body := agent.SplitSkillFrontmatter(data)
+				if fm != nil {
+					if fm.Description != "" {
+						desc = fm.Description
+					}
+					// Top-level `env:` shortcut wins; fall back to the
+					// namespaced metadata.fastclaw|openclaw.env form.
+					if len(fm.Env) > 0 {
+						envSpec = fm.Env
+					} else if meta := agent.ParseSkillMetadata(&fm.Metadata); meta != nil && meta.Meta() != nil {
+						envSpec = meta.Meta().Env
+					}
 				}
-				// Top-level `env:` shortcut wins; fall back to the
-				// namespaced metadata.fastclaw|openclaw.env form.
-				if len(fm.Env) > 0 {
-					envSpec = fm.Env
-				} else if meta := agent.ParseSkillMetadata(&fm.Metadata); meta != nil && meta.Meta() != nil {
-					envSpec = meta.Meta().Env
-				}
-			}
-			if desc == "" {
-				for _, line := range strings.SplitN(body, "\n", 5) {
-					line = strings.TrimSpace(line)
-					if line != "" && !strings.HasPrefix(line, "#") {
-						desc = line
-						break
+				if desc == "" {
+					for _, line := range strings.SplitN(body, "\n", 5) {
+						line = strings.TrimSpace(line)
+						if line != "" && !strings.HasPrefix(line, "#") {
+							desc = line
+							break
+						}
 					}
 				}
 			}
@@ -174,11 +207,18 @@ func (s *Server) handleDeleteAgentSkill(w http.ResponseWriter, r *http.Request) 
 	if s.requireAgentOwner(w, r, id) == nil {
 		return
 	}
+	// A path segment, never "." or "..": RemoveAll below would take the
+	// agent's whole home with it.
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		jsonResponse(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid skill name"})
+		return
+	}
 	homePath, err := config.AgentHomeDir(id)
 	if err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
+	creator := isCreatorSkill(filepath.Join(homePath, "skills"), name)
 	skillPath := filepath.Join(homePath, "skills", name)
 	if err := os.RemoveAll(skillPath); err != nil {
 		jsonResponse(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": err.Error()})
@@ -190,6 +230,9 @@ func (s *Server) handleDeleteAgentSkill(w http.ResponseWriter, r *http.Request) 
 			slog.Warn("failed to remove agent skill from object store",
 				"agent", id, "skill", name, "error", derr)
 		}
+	}
+	if creator {
+		s.dropCreatorSkillEnv(r, id, name)
 	}
 	// Hot-reload the agent so the removed skill drops out of its context.
 	if ag := s.resolveAgent(r, id); ag != nil {

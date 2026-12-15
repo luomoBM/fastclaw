@@ -6,21 +6,27 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/fastclaw-ai/fastclaw/internal/agent"
+	"github.com/fastclaw-ai/fastclaw/internal/agl"
 	"github.com/fastclaw-ai/fastclaw/internal/api"
 	"github.com/fastclaw-ai/fastclaw/internal/auth"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/connectors"
 	"github.com/fastclaw-ai/fastclaw/internal/daemon"
 	"github.com/fastclaw-ai/fastclaw/internal/gateway"
+	"github.com/fastclaw-ai/fastclaw/internal/memwatch"
 	coderuntime "github.com/fastclaw-ai/fastclaw/internal/runtime"
 	"github.com/fastclaw-ai/fastclaw/internal/sandbox"
 	"github.com/fastclaw-ai/fastclaw/internal/setup"
+	"github.com/fastclaw-ai/fastclaw/internal/share"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
+	"github.com/fastclaw-ai/fastclaw/internal/usermcp"
 )
 
 // apiResolver adapts *gateway.Gateway to api.UserResolver.
@@ -89,11 +95,16 @@ func (a *apiResolver) DispatchFeishuWebhook(accountID string, body []byte) ([]by
 	return a.gw.DispatchFeishuWebhook(accountID, body)
 }
 
-func (a *apiResolver) DispatchLINEWebhook(accountID string, body []byte, signature string) ([]byte, int, error) {
-	return a.gw.DispatchLINEWebhook(accountID, body, signature)
+func (a *apiResolver) DispatchLINEWebhook(accountID string, body []byte, signature, publicBase string) ([]byte, int, error) {
+	return a.gw.DispatchLINEWebhook(accountID, body, signature, publicBase)
+}
+
+func (a *apiResolver) ServeLINEMedia(accountID, name string) ([]byte, string, error) {
+	return a.gw.ServeLINEMedia(accountID, name)
 }
 
 func main() {
+	var showVersion bool
 	rootCmd := &cobra.Command{
 		Use:   "fastclaw",
 		Short: "FastClaw - Multi-User AI Agent Platform",
@@ -111,12 +122,17 @@ func main() {
 			})))
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if showVersion {
+				versionCmd().Run(cmd, args)
+				return nil
+			}
 			if isInteractiveTerminal(os.Stdin, os.Stdout) {
 				return runChat(cmd.Context(), chatOptions{})
 			}
 			return runGateway(18953)
 		},
 	}
+	rootCmd.Flags().BoolVar(&showVersion, "version", false, "Print FastClaw version")
 
 	rootCmd.AddCommand(gatewayCmd())
 	rootCmd.AddCommand(chatCmd())
@@ -189,6 +205,13 @@ func runGateway(port int) error {
 		port = env.Gateway.Port
 	}
 
+	if home, err := config.HomeDir(); err == nil {
+		slog.Info("fastclaw instance", "home", home, "port", port)
+		// Heap profiles on memory spikes (and pprof when configured);
+		// the home dir is the persistent volume in the cloud pod.
+		memwatch.Start(context.Background(), filepath.Join(home, "debug"))
+	}
+
 	agent.InstallBundledSkills()
 
 	if err := daemon.WritePIDFile(); err != nil {
@@ -199,6 +222,18 @@ func runGateway(port int) error {
 	gw, err := gateway.New(env)
 	if err != nil {
 		return fmt.Errorf("create gateway: %w", err)
+	}
+
+	// The person's connected third-party accounts (internal/connectors):
+	// configured in System → Tools → Connectors, else from
+	// FASTCLAW_CONNANY_URL + FASTCLAW_CONNANY_API_KEY; off when neither.
+	connectors.SetEnvFallback(connectors.Settings{URL: env.Connany.URL, APIKey: env.Connany.APIKey})
+	if _, err := connectors.Apply(context.Background(), gw.Store()); err != nil {
+		slog.Error("connectors disabled", "error", err)
+	}
+	// MCP servers people add themselves (Connectors → Custom MCP).
+	if err := usermcp.Init(context.Background(), gw.Store()); err != nil {
+		slog.Error("custom MCP servers disabled", "error", err)
 	}
 
 	// Remove credential-bearing env vars from the process environment
@@ -242,6 +277,25 @@ func runGateway(port int) error {
 	apiSrv := api.NewServer(&apiResolver{gw: gw}, authResolver, gwCfg)
 	apiSrv.SetMeter(gw.Usage())
 	apiSrv.SetQuotaStore(gw.QuotaStore())
+	apiSrv.SetStore(gw.Store())
+	apiSrv.SetWorkspaceStore(gw.Workspace())
+	// Download links on our own domain (<FASTCLAW_PUBLIC_URL>/f/...): the
+	// fallback when an IM channel can't carry a file itself.
+	if sh := share.New(gw.Workspace(), os.Getenv("FASTCLAW_PUBLIC_URL")); sh != nil {
+		share.SetDefault(sh)
+		go sh.RunSweeper(context.Background())
+	}
+	// "Connect my computer": the agl hub at <FASTCLAW_PUBLIC_URL>/agl,
+	// /v1/machines, and runtime "agl" agents whose IM turns run on the
+	// owner's linked machine. FASTCLAW_PUBLIC_URL is the origin machines
+	// and install commands use (falls back to the request's origin).
+	if ms, ok := gw.Store().(store.MachineStore); ok {
+		aglHub := agl.NewHub(ms, os.Getenv("FASTCLAW_PUBLIC_URL"))
+		// Optional mirror for agl binaries (default: GitHub releases).
+		aglHub.SetReleaseURL(os.Getenv("FASTCLAW_AGL_RELEASE_URL"))
+		apiSrv.SetAglHub(aglHub)
+		gw.EnableAgl(aglHub)
+	}
 	webSrv.SetAPIServer(apiSrv)
 
 	// Coding-agent project runtime: long-lived dev-server sandbox +

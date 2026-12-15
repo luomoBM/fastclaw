@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fastclaw-ai/fastclaw/internal/billing"
 	"github.com/fastclaw-ai/fastclaw/internal/workspace"
 )
 
@@ -41,6 +42,9 @@ type LifecyclePool struct {
 	// lazy-creation re-hydrates from the durable store).
 	lastUsed map[string]time.Time
 	hydrated map[string]bool
+	// inFlight tracks active sandbox operations per key so evictIdle
+	// never destroys a container while a long-running exec is still inside it.
+	inFlight map[string]int
 	// scopes maps the same composite key back to (agentID, sessionID) so
 	// flush + release paths can talk to the right workspace scope without
 	// re-parsing the key.
@@ -78,6 +82,7 @@ func NewLifecyclePool(inner ExecutorPool, idleTTL, sweep time.Duration) *Lifecyc
 		sweep:    sweep,
 		lastUsed: make(map[string]time.Time),
 		hydrated: make(map[string]bool),
+		inFlight: make(map[string]int),
 		scopes:   make(map[string]sandboxScope),
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
@@ -141,6 +146,9 @@ func (p *LifecyclePool) evictIdle() {
 	p.mu.Lock()
 	toEvict := make([]sandboxScope, 0)
 	for k, t := range p.lastUsed {
+		if p.inFlight[k] > 0 {
+			continue
+		}
 		if t.Before(cutoff) {
 			toEvict = append(toEvict, p.scopes[k])
 		}
@@ -232,6 +240,16 @@ func (p *LifecyclePool) Get(ctx context.Context, agentID, projectID, sessionID s
 	return &lazyExecutor{pool: p, scope: sandboxScope{agentID: agentID, projectID: projectID, sessionID: sessionID}}, nil
 }
 
+// Live reports whether the scope's sandbox exists (or is being created)
+// right now. Callers that only need to drop a file in /workspace use it
+// to avoid paying a cold start: when nothing is live, a file already in
+// the workspace store reaches the sandbox through hydrate-on-create.
+func (p *LifecyclePool) Live(agentID, projectID, sessionID string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.hydrated[poolKey(agentID, projectID, sessionID)]
+}
+
 // Release forwards to the inner pool and drops the lastUsed entry. Useful
 // for explicit teardown (agent deletion) — normal flow relies on idle
 // eviction.
@@ -240,6 +258,7 @@ func (p *LifecyclePool) Release(agentID, projectID, sessionID string) error {
 	p.mu.Lock()
 	delete(p.lastUsed, k)
 	delete(p.hydrated, k)
+	delete(p.inFlight, k)
 	delete(p.scopes, k)
 	p.mu.Unlock()
 	return p.inner.Release(agentID, projectID, sessionID)
@@ -260,6 +279,7 @@ func (p *LifecyclePool) CloseAll() {
 	p.mu.Lock()
 	p.lastUsed = make(map[string]time.Time)
 	p.hydrated = make(map[string]bool)
+	p.inFlight = make(map[string]int)
 	p.scopes = make(map[string]sandboxScope)
 	p.mu.Unlock()
 }
@@ -300,6 +320,30 @@ func (p *LifecyclePool) getInner(ctx context.Context, sc sandboxScope) (Executor
 	return ex, nil
 }
 
+func (p *LifecyclePool) beginOp(sc sandboxScope) {
+	k := poolKey(sc.agentID, sc.projectID, sc.sessionID)
+	p.mu.Lock()
+	p.inFlight[k]++
+	if _, live := p.scopes[k]; live {
+		p.lastUsed[k] = time.Now()
+	}
+	p.mu.Unlock()
+}
+
+func (p *LifecyclePool) endOp(sc sandboxScope) {
+	k := poolKey(sc.agentID, sc.projectID, sc.sessionID)
+	p.mu.Lock()
+	if n := p.inFlight[k] - 1; n > 0 {
+		p.inFlight[k] = n
+	} else {
+		delete(p.inFlight, k)
+	}
+	if _, live := p.scopes[k]; live {
+		p.lastUsed[k] = time.Now()
+	}
+	p.mu.Unlock()
+}
+
 // lazyExecutor is what Get() hands back. Each tool call routes through
 // pool.getInner which (a) refreshes the idle timer and (b) lazily creates
 // the real sandbox if this is the first call since last eviction.
@@ -309,11 +353,22 @@ type lazyExecutor struct {
 }
 
 func (l *lazyExecutor) Exec(ctx context.Context, command string, timeout time.Duration) (string, error) {
+	// Starting a sandbox command is a costly call: the account's billing
+	// hook may refuse it (the message goes back to the model).
+	if err := billing.AuthorizeTool(ctx, billing.KindSandbox, l.Backend(), "",
+		billing.Estimate{Units: timeout.Seconds(), Unit: "second"}); err != nil {
+		return "", err
+	}
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err
 	}
+	started := time.Now()
 	out, execErr := ex.Exec(ctx, command, timeout)
+	// The sandbox ran the command (a non-zero exit is still sandbox time).
+	l.meter(ctx, "exec", started)
 	// Post-exec sync only for cloud sandboxes (RemoteWorkspace marker).
 	// Docker's /workspace is bind-mounted to host so files appear
 	// instantly with no sync needed; rerunning the snapshot+Put cycle
@@ -330,19 +385,41 @@ func (l *lazyExecutor) Exec(ctx context.Context, command string, timeout time.Du
 }
 
 func (l *lazyExecutor) ReadFile(ctx context.Context, path string) (string, error) {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err
 	}
-	return ex.ReadFile(ctx, path)
+	started := time.Now()
+	out, readErr := ex.ReadFile(ctx, path)
+	if readErr == nil {
+		l.meter(ctx, "read_file", started)
+	}
+	return out, readErr
+}
+
+// meter records one sandbox operation's wall time as a usage event.
+func (l *lazyExecutor) meter(ctx context.Context, op string, started time.Time) {
+	billing.Record(ctx, billing.Event{
+		Kind: billing.KindSandbox, Provider: l.Backend(),
+		Units: time.Since(started).Seconds(), Unit: "second",
+		Detail: map[string]any{"op": op},
+	})
 }
 
 func (l *lazyExecutor) WriteFile(ctx context.Context, path, content string) (string, error) {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err
 	}
+	started := time.Now()
 	out, writeErr := ex.WriteFile(ctx, path, content)
+	if writeErr == nil {
+		l.meter(ctx, "write_file", started)
+	}
 	// Mirror writes to the durable store on cloud sandboxes — same
 	// reasoning as the post-exec sync above. Without this, write_file
 	// (and apply_patch) calls that fall through to ex.WriteFile (any
@@ -389,11 +466,18 @@ func (p *LifecyclePool) mirrorSandboxWrite(ctx context.Context, sc sandboxScope,
 }
 
 func (l *lazyExecutor) ListDir(ctx context.Context, path string) (string, error) {
+	l.pool.beginOp(l.scope)
+	defer l.pool.endOp(l.scope)
 	ex, err := l.pool.getInner(ctx, l.scope)
 	if err != nil {
 		return "", err
 	}
-	return ex.ListDir(ctx, path)
+	started := time.Now()
+	out, listErr := ex.ListDir(ctx, path)
+	if listErr == nil {
+		l.meter(ctx, "list_dir", started)
+	}
+	return out, listErr
 }
 
 // Close on a lazy proxy is a no-op — the underlying executor's lifetime is

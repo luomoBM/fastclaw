@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"os"
 
 	"github.com/fastclaw-ai/fastclaw/internal/channels"
 	"github.com/fastclaw-ai/fastclaw/internal/sandbox"
@@ -21,6 +22,22 @@ func (g *Gateway) InvalidateUser(userID string) {
 	slog.Info("user space invalidated; will reload on next access", "user", userID)
 }
 
+// InvalidateAccount drops the account's own space and those of its app's
+// end users (app_user spaces run the account's agents with the account's
+// settings), after the account changes settings they inherit (tools).
+func (g *Gateway) InvalidateAccount(userID string) {
+	if g.users == nil || userID == "" {
+		return
+	}
+	for _, sp := range g.users.all() {
+		if sp.UserID == userID || sp.AppOwnerUserID == userID {
+			g.users.invalidate(sp.UserID)
+		}
+	}
+	g.users.invalidate(userID)
+	slog.Info("account invalidated with its end users' spaces", "user", userID)
+}
+
 // InvalidateAgent drops every cached UserSpace that currently holds the
 // given agent — owner's space (always preloaded by loadUserSpace) plus
 // any foreign space that lazy-attached via EnsureAgent (super_admin
@@ -35,7 +52,7 @@ func (g *Gateway) InvalidateAgent(agentID string) {
 		if sp.Agents == nil {
 			continue
 		}
-		if sp.Agents.AgentByID(agentID) != nil {
+		if sp.Agents.Has(agentID) {
 			g.users.invalidate(sp.UserID)
 		}
 	}
@@ -122,13 +139,16 @@ func (g *Gateway) RegisterChannel(rec store.ChannelRecord) error {
 	return registerChannelFromRecord(rec, g.bus, g.chanMgr, g.store, true)
 }
 
-// UnregisterChannel removes a channel from the routing table. Note:
-// the bot's polling goroutine is left to die when the root ctx ends —
-// see channels.Manager.Unregister for why. Inbound messages stop
-// routing to the agent the moment the binding row is deleted.
+// UnregisterChannel removes a channel from the routing table and stops
+// its running polling/connection goroutine immediately.
 func (g *Gateway) UnregisterChannel(channelType, accountID string) {
 	if g.chanMgr == nil {
 		return
+	}
+	// Adapters bound to a linked device (WhatsApp) unlink it, so it
+	// doesn't linger under the phone's linked devices.
+	if u, ok := g.chanMgr.Get(channelType, accountID).(interface{ Unlink() }); ok {
+		go u.Unlink()
 	}
 	g.chanMgr.Unregister(channelType, accountID)
 }
@@ -136,9 +156,10 @@ func (g *Gateway) UnregisterChannel(channelType, accountID string) {
 // DispatchLINEWebhook hands a raw LINE webhook POST body off to the
 // adapter for accountID. Signature is the value of the `x-line-signature`
 // header — the adapter checks it against HMAC-SHA256(channel_secret,
-// body). Returns the response body + status the HTTP handler should
-// write back; LINE retries on non-2xx.
-func (g *Gateway) DispatchLINEWebhook(accountID string, body []byte, signature string) (responseBody []byte, status int, err error) {
+// body). publicBase is the scheme://host the request arrived on, which
+// the adapter uses for outbound media URLs. Returns the response body +
+// status the HTTP handler should write back; LINE retries on non-2xx.
+func (g *Gateway) DispatchLINEWebhook(accountID string, body []byte, signature, publicBase string) (responseBody []byte, status int, err error) {
 	if g.chanMgr == nil {
 		return nil, 503, errors.New("channel manager not running")
 	}
@@ -150,7 +171,20 @@ func (g *Gateway) DispatchLINEWebhook(accountID string, body []byte, signature s
 	if !ok {
 		return nil, 500, errors.New("registered channel is not a LINE adapter")
 	}
-	return ln.HandleWebhook(body, signature)
+	return ln.HandleWebhook(body, signature, publicBase)
+}
+
+// ServeLINEMedia returns an outbound media file the LINE adapter for
+// accountID stored for LINE to fetch (see channels.LINE.ServeMedia).
+func (g *Gateway) ServeLINEMedia(accountID, name string) ([]byte, string, error) {
+	if g.chanMgr == nil {
+		return nil, "", errors.New("channel manager not running")
+	}
+	ln, ok := g.chanMgr.Get("line", accountID).(*channels.LINE)
+	if !ok {
+		return nil, "", os.ErrNotExist
+	}
+	return ln.ServeMedia(name)
 }
 
 // DispatchFeishuWebhook hands a raw Feishu webhook POST body off to the

@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -105,7 +107,7 @@ func TestChatbotPrompt_EmptyChatter(t *testing.T) {
 	cb := newChatbotBuilder(store)
 	chatterMem := cb.memory.WithUserID(chatterUID)
 
-	prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem)
+	prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem, false)
 
 	// Headers we depend on for the fingerprint log.
 	mustContain(t, prompt, "# SOUL.md")
@@ -139,7 +141,7 @@ func TestChatbotPrompt_PopulatedChatter(t *testing.T) {
 	cb := newChatbotBuilder(store)
 	chatterMem := cb.memory.WithUserID(chatterUID)
 
-	prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem)
+	prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem, false)
 
 	// Populated USER.md must show real content, not the placeholder.
 	mustContain(t, prompt, "Name: 品冠")
@@ -169,7 +171,7 @@ func TestChatbotPrompt_KnowledgeSourceIDsFollowUploadOrder(t *testing.T) {
 	store.put(testAgentID, ownerUID, "knowledge/bbb-pricing.md", "pricing body")
 	cb := newChatbotBuilder(store)
 
-	prompt := cb.BuildSystemPromptAs(chatterUID, cb.memory.WithUserID(chatterUID))
+	prompt := cb.BuildSystemPromptAs(chatterUID, cb.memory.WithUserID(chatterUID), false)
 
 	// Pinned KNOWLEDGE.md is K1, uploaded files follow in path order.
 	mustContain(t, prompt, "## [K1] KNOWLEDGE.md")
@@ -195,7 +197,7 @@ func TestChatbotPrompt_LargeKnowledgeSwitchesToIndexMode(t *testing.T) {
 	store.put(testAgentID, ownerUID, "knowledge/bbb-faq.md", "small faq body")
 	cb := newChatbotBuilder(store)
 
-	prompt := cb.BuildSystemPromptAs(chatterUID, cb.memory.WithUserID(chatterUID))
+	prompt := cb.BuildSystemPromptAs(chatterUID, cb.memory.WithUserID(chatterUID), false)
 
 	mustContain(t, prompt, `<agent_knowledge_base mode="index">`)
 	mustContain(t, prompt, "knowledge_search")
@@ -216,7 +218,7 @@ func TestChatbotPrompt_NoMemorySearchEscapeHatch(t *testing.T) {
 	store := newFakeMemoryStore()
 	cb := newChatbotBuilder(store)
 	chatterMem := cb.memory.WithUserID(chatterUID)
-	prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem)
+	prompt := cb.BuildSystemPromptAs(chatterUID, chatterMem, false)
 
 	// memory_search must not appear in the chatbot prompt — it's a) not
 	// in the chatbot tool allowlist and b) we explicitly tell the model
@@ -238,7 +240,7 @@ func TestAgentMode_NoChatbotPersistenceInstructions(t *testing.T) {
 	cb.userID = ownerUID
 	// promptMode left empty → defaults to agent mode.
 
-	prompt := cb.BuildSystemPromptAs(chatterUID, mem.WithUserID(chatterUID))
+	prompt := cb.BuildSystemPromptAs(chatterUID, mem.WithUserID(chatterUID), false)
 
 	mustNotContain(t, prompt, "Remembering things across conversations")
 	mustNotContain(t, prompt, "You CAN remember chatters across sessions")
@@ -264,4 +266,30 @@ func firstN(s string, n int) string {
 		return s
 	}
 	return s[:n] + "…"
+}
+
+// A chatter with no USER.md / MEMORY.md row of their own must never see
+// the agent's on-disk copy: that file is whichever chatter wrote last.
+// Each app user runs in their own user space, so chatterUID == cb.userID
+// there, which used to open the disk fallback.
+func TestChatbotPrompt_NoDiskFallbackForPerChatterFiles(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, "USER.md"), []byte("language: Vietnamese (someone else)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, "MEMORY.md"), []byte("someone else's memory"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store := newFakeMemoryStore()
+	cb := newChatbotBuilder(store)
+	cb.home = home
+	for _, name := range []string{"USER.md", "MEMORY.md"} {
+		if got := cb.loadFileForUser(name, ownerUID); got != "" {
+			t.Fatalf("%s: read the shared disk copy: %q", name, got)
+		}
+	}
+	prompt := cb.BuildSystemPromptAs(ownerUID, cb.memory, false)
+	if strings.Contains(prompt, "someone else") {
+		t.Fatalf("prompt carries another chatter's file:\n%s", prompt)
+	}
 }

@@ -27,12 +27,10 @@ type Manager struct {
 	// Web fanout, plugin channels) are not present in the map and run
 	// their Start unconditionally on every replica.
 	singleton map[string]struct{}
-	// tgTokens tracks Telegram bot tokens already claimed by this
-	// process so we never start two pollers on the same token (they'd
-	// fight over the long-poll lock and spam 409 Conflict forever).
-	// Sticky for the process lifetime — Unregister doesn't release,
-	// because the underlying GetUpdatesChan goroutine can't be cancelled
-	// mid-poll (see Unregister).
+	// tgTokens tracks Telegram bot tokens currently claimed by active
+	// adapters in this process so we never start two pollers on the
+	// same token (they'd fight over the long-poll lock and spam 409
+	// Conflict forever). Released by Unregister (and ReleaseTelegramToken).
 	tgTokens map[string]struct{}
 	bus      *bus.MessageBus
 	// leaser + holderID drive the cross-process singleton gate. nil
@@ -95,6 +93,17 @@ func (m *Manager) ClaimTelegramToken(token string) bool {
 	return true
 }
 
+// ReleaseTelegramToken frees a previously claimed Telegram bot token
+// (e.g. when NewTelegram fails after claiming, or an adapter stops).
+func (m *Manager) ReleaseTelegramToken(token string) {
+	if token == "" {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.tgTokens, token)
+}
+
 // Register adds a channel to the manager keyed by channel:accountID.
 // Use this BEFORE Start; for hot-add after Start, use RegisterAndStart.
 func (m *Manager) Register(ch Channel) {
@@ -143,11 +152,23 @@ func (m *Manager) registerAndStart(ch Channel, singleton bool) {
 	m.mu.Lock()
 	key := channelKey(ch.Name(), ch.AccountID())
 	previous := m.active[key]
+	prevCh := m.channels[key]
 	m.generations[key]++
 	generation := m.generations[key]
+	if prevTg, ok := prevCh.(*Telegram); ok && prevTg != nil {
+		newTok := ""
+		if newTg, ok := ch.(*Telegram); ok && newTg != nil {
+			newTok = newTg.BotToken()
+		}
+		if prevTok := prevTg.BotToken(); prevTok != "" && prevTok != newTok {
+			delete(m.tgTokens, prevTok)
+		}
+	}
 	m.channels[key] = ch
 	if singleton {
 		m.singleton[key] = struct{}{}
+	} else {
+		delete(m.singleton, key)
 	}
 	ctx := m.rootCtx
 	leaser := m.leaser
@@ -163,19 +184,28 @@ func (m *Manager) registerAndStart(ch Channel, singleton bool) {
 	m.launchChannel(ctx, key, generation, ch, singleton, leaser, holderID, true)
 }
 
-// Unregister removes a channel from the routing table and signals its
-// Start goroutine to stop. It deliberately does not wait: adapters may
-// unregister themselves from inside Start callbacks, and waiting there
-// would deadlock on their own completion.
+// Unregister removes a channel from the routing table, signals its
+// Start/lease goroutine to stop immediately, and releases any claimed
+// Telegram bot token so the bot stops polling upstream right away.
+// It deliberately does not wait: adapters may unregister themselves from
+// inside Start callbacks, and waiting there would deadlock on their own
+// completion.
 func (m *Manager) Unregister(channelType, accountID string) {
-	m.mu.Lock()
 	key := channelKey(channelType, accountID)
+	m.mu.Lock()
+	ch := m.channels[key]
 	run := m.active[key]
 	m.generations[key]++
 	delete(m.channels, key)
 	delete(m.singleton, key)
+	if tg, ok := ch.(*Telegram); ok && tg != nil {
+		if tok := tg.BotToken(); tok != "" {
+			delete(m.tgTokens, tok)
+		}
+	}
 	m.mu.Unlock()
 	if run != nil {
+		slog.Info("stopping unregistered channel", "key", key)
 		run.cancel()
 	}
 }
@@ -362,6 +392,23 @@ func (m *Manager) SendTyping(channel, accountID, chatID string) {
 	if err := ch.SendTyping(chatID); err != nil {
 		slog.Debug("send typing failed", "key", key, "error", err)
 	}
+}
+
+// StartMessageTyping starts a message-scoped typing cue on channels that
+// implement MessageTypingIndicator. Returns a no-op stop func otherwise.
+func (m *Manager) StartMessageTyping(channel, accountID, chatID, messageID string) (stop func()) {
+	key := channelKey(channel, accountID)
+	m.mu.Lock()
+	ch, ok := m.channels[key]
+	m.mu.Unlock()
+	if !ok {
+		return func() {}
+	}
+	ti, ok := ch.(MessageTypingIndicator)
+	if !ok {
+		return func() {}
+	}
+	return ti.StartMessageTyping(chatID, messageID)
 }
 
 // Has returns true when a channel with the given key is registered.

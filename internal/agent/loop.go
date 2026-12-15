@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,20 +10,26 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/codeany-ai/open-agent-sdk-go/costtracker"
 
 	"github.com/fastclaw-ai/fastclaw/internal/agent/goal"
 	"github.com/fastclaw-ai/fastclaw/internal/agent/tools"
+	"github.com/fastclaw-ai/fastclaw/internal/billing"
 	"github.com/fastclaw-ai/fastclaw/internal/buildinfo"
 	"github.com/fastclaw-ai/fastclaw/internal/bus"
 	"github.com/fastclaw-ai/fastclaw/internal/channels"
 	"github.com/fastclaw-ai/fastclaw/internal/config"
+	"github.com/fastclaw-ai/fastclaw/internal/drain"
 	"github.com/fastclaw-ai/fastclaw/internal/mcp"
 	"github.com/fastclaw-ai/fastclaw/internal/privacy"
 	"github.com/fastclaw-ai/fastclaw/internal/provider"
+	"github.com/fastclaw-ai/fastclaw/internal/redact"
 	coderuntime "github.com/fastclaw-ai/fastclaw/internal/runtime"
 	"github.com/fastclaw-ai/fastclaw/internal/sandbox"
 	"github.com/fastclaw-ai/fastclaw/internal/scope"
@@ -35,15 +42,19 @@ import (
 
 // Agent is the ReAct agent loop.
 type Agent struct {
-	name                 string
-	provider             provider.Provider
-	registry             *tools.Registry
-	sessions             *session.Manager
-	memory               *Memory
-	ctxBuilder           *ContextBuilder
-	mcpMgr               *mcp.Manager
-	hooks                *HookRegistry
-	model                string
+	name       string
+	provider   provider.Provider
+	registry   *tools.Registry
+	sessions   *session.Manager
+	memory     *Memory
+	ctxBuilder *ContextBuilder
+	mcpMgr     *mcp.Manager
+	hooks      *HookRegistry
+	model      string
+	// providers are the LLM provider credentials visible to this agent
+	// (system + owner + agent scope), kept so a per-turn model override
+	// (WithTurnModel) can reach a provider other than the default one.
+	providers            map[string]config.ProviderConfig
 	maxTokens            int
 	temperature          float64
 	maxToolIterations    int
@@ -62,23 +73,33 @@ type Agent struct {
 	// even after the operator explicitly chose chatbot/customize.
 	// PromptMode also drives the per-turn tool filter via
 	// builtinAllowForMode below.
-	promptMode    string
-	homePath      string // agent's home: SOUL.md, sessions, memory, skills
-	workspacePath string // working dir where agent creates user files
-	homeDir       string // FastClaw root, ~/.fastclaw
-	ownerUserID   string // the user that owns this agent (for hook namespacing)
+	promptMode string
+	// listReachableAgents: the message_agent roster (nil = none). Set by
+	// registerMessageAgent.
+	listReachableAgents func(ctx context.Context) ([]AgentBrief, error)
+	// endUserConnectors: see EndUserConnectorGate (nil = none).
+	endUserConnectors EndUserConnectorGate
+	homePath          string // agent's home: SOUL.md, sessions, memory, skills
+	workspacePath     string // working dir where agent creates user files
+	homeDir           string // FastClaw root, ~/.fastclaw
+	ownerUserID       string // the UserSpace user the agent runs for (hook / data namespacing)
+	// agentOwnerID is agents.user_id — the account that actually owns the
+	// agent. It differs from ownerUserID whenever the agent runs in another
+	// user's space (an app's end-user, a public-link visitor, an admin
+	// browsing). Owner/operator trust is decided against it.
+	agentOwnerID string
 	// admins is the per-channel allowlist of chatters who can run write-
 	// mode slash commands (/new /undo /retry /compact /model /personality).
 	// Keyed by channel name (e.g. "discord" → ["123...", "456..."]). Empty
 	// or absent → no gate, anyone can run the command (legacy default).
-	admins          map[string][]string
-	skillsCfg       config.SkillsConfig
-	globalSkillsCfg config.SkillsCfg
-	messageBus      *bus.MessageBus
-	subAgentSpawner tools.SubAgentSpawner
-	ftsStore        *store.FTSStore
-	piiScrubEnabled bool
-	memoryCfg       config.MemoryCfg
+	admins                  map[string][]string
+	skillsCfg               config.SkillsConfig
+	globalSkillsCfg         config.SkillsCfg
+	messageBus              *bus.MessageBus
+	subAgentSpawner         tools.SubAgentSpawner
+	ftsStore                *store.FTSStore
+	piiScrubEnabled         bool
+	memoryCfg               config.MemoryCfg
 	workspaceHistoryEnabled bool
 	history                 *workspace.History
 	// splitReplies is the per-agent multi-bubble toggle. Gates the
@@ -86,7 +107,8 @@ type Agent struct {
 	// to the LLM (see renderChannelHints) AND stamps
 	// OutboundMessage.AllowSplit so the dispatcher splits the reply at
 	// the marker before handing each chunk to the channel adapter.
-	// Per-agent only — there's no system-level fallback.
+	// Per-agent only — there's no system-level fallback. On unless the
+	// agent explicitly opts out (see splitRepliesEnabled).
 	splitReplies bool
 	// memoryStore is the optional Store-backed source of identity files
 	// (SOUL.md, IDENTITY.md, ...). Kept on the Agent so ReloadWorkspaceFiles
@@ -111,6 +133,7 @@ type Agent struct {
 	workspaceStore workspace.Store
 	skillsLearner  *SkillsLearner
 	turnCount      int
+	turnCounter    *atomic.Int64
 	engine         *sdkEngine
 	costTracker    *costtracker.Tracker
 	agentID        string
@@ -122,6 +145,10 @@ type Agent struct {
 	// agent loop checks the owner's quota before processing a turn.
 	// Nil means no quota enforcement (unlimited).
 	quotaStore usage.QuotaStore
+	// billing records usage events and asks the paying account's billing
+	// hook before turns and costly tools (docs/usage-metering.md). Nil
+	// records nothing and allows everything.
+	billing *billing.Service
 	// sandboxPool is the per-user (agent + session) sandbox pool. Set
 	// once at boot/hot-reload by attachSandboxToAgents; bindSession
 	// pulls a session-scoped executor from it at the top of every turn
@@ -192,9 +219,8 @@ func (a *Agent) SetSandboxPool(p sandbox.ExecutorPool) {
 // can stamp it onto persisted rows for later replay. Called at the top
 // of HandleMessage / HandleMessageStream before any tool runs.
 //
-// Mutating the shared registry across concurrent chats would race, but
-// the current invariant is one chat-in-flight per agent — the gateway
-// serializes per-agent turns. Documenting it here in case that changes.
+// HandleMessage and HandleMessageStream fork the registry before binding,
+// so concurrent topics never mutate each other's tool or workspace scope.
 func (a *Agent) bindSession(ctx context.Context, channel, accountID, sessionID, projectID string) {
 	a.registry.SetSessionID(sessionID)
 	a.registry.SetProjectID(projectID)
@@ -295,12 +321,13 @@ func NewAgentWithFullCfg(rc config.ResolvedAgent, prov provider.Provider, mb *bu
 	// Set up skills learner if configured
 	if fullCfg.SkillsLearner.Enabled {
 		model := fullCfg.SkillsLearner.Model
-		if model == "" {
+		if model == "" || agentUsesBYOK(rc.Model, rc.Providers) {
 			model = rc.Model
 		}
 		learnerLoader := NewSkillsLoaderWithGlobal(homeDir, rc.Home, "", rc.Skills, fullCfg.Skills)
 		learnerLoader.agentID = rc.ID
 		ag.skillsLearner = NewSkillsLearner(rc.Home, prov, model, learnerLoader.AllSkillDirs()...)
+		ag.skillsLearner.onUsage = ag.meterBackground
 		if fullCfg.SkillsLearner.MinToolCalls > 0 {
 			ag.skillsLearner.minToolCalls = fullCfg.SkillsLearner.MinToolCalls
 		}
@@ -341,7 +368,8 @@ func NewAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider.Provider, mb *
 	// workspaceStore. The manager will call ReloadWorkspaceFiles after
 	// wiring to refresh the summary with OSS-hosted skills, and runOnce
 	// re-hydrates on every turn to pick up later uploads.
-	loader := NewSkillsLoaderWithGlobal(homeDir, rc.Home, "", rc.Skills, globalSkillsCfg)
+	loader := NewSkillsLoaderWithGlobal(homeDir, rc.Home, "", rc.Skills, globalSkillsCfg).
+		WithSandbox(buildinfo.IsSandboxEnforced())
 	loader.agentID = rc.ID
 	skills := loader.LoadSkills()
 	skillsSummary := loader.BuildSkillsSummary(skills)
@@ -379,6 +407,7 @@ func NewAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider.Provider, mb *
 
 	ag := &Agent{
 		name:                 rc.ID,
+		turnCounter:          &atomic.Int64{},
 		provider:             prov,
 		registry:             registry,
 		sessions:             session.NewManager(rc.Home + "/sessions"),
@@ -386,6 +415,7 @@ func NewAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider.Provider, mb *
 		ctxBuilder:           newContextBuilderWithSandbox(rc.Home, workspace, memory, skillsSummary, rc.Thinking, sandboxEnforced, rc.Sandbox.Backend, rc.PromptMode),
 		hooks:                hooks,
 		model:                rc.Model,
+		providers:            rc.Providers,
 		maxTokens:            rc.MaxTokens,
 		temperature:          rc.Temperature,
 		maxToolIterations:    rc.MaxToolIterations,
@@ -407,16 +437,14 @@ func NewAgentWithSkillsCfg(rc config.ResolvedAgent, prov provider.Provider, mb *
 	// Multi-bubble split-replies: per-agent only — system-level toggle
 	// was removed since "every agent splits the same way" is rarely
 	// what an operator wants for a deployment running multiple personas.
-	// nil override = off (default); non-nil = explicit value. Plumbed at
+	// nil override = on (default); non-nil = explicit value. Plumbed at
 	// this layer (not just NewAgentWithFullCfg) so foreign-attached
 	// agents — chatters reaching an agent they don't own via a channel
 	// binding — also pick up the toggle. Without this the wechat
 	// dispatcher hint never reaches the LLM for non-owner chatters and
 	// the model falls back to markdown `---` separators that render as
 	// one bubble.
-	if rc.SplitReplies != nil {
-		ag.splitReplies = *rc.SplitReplies
-	}
+	ag.splitReplies = splitRepliesEnabled(rc.SplitReplies)
 	// Stamp the operator-given display name onto the context builder
 	// so an empty IDENTITY.md doesn't leak the base-model identity
 	// ("I am Claude") through to chatters — the system prompt's
@@ -607,12 +635,12 @@ func (a *Agent) SteerWeb(sessionId, projectIDHint, text string) bool {
 // turn is active so the caller falls back to taskQueue.Submit.
 func (a *Agent) SteerInbound(msg bus.InboundMessage, text string) bool {
 	sess := a.sessions.Get(sessionTriple(msg, msg.ProjectID))
-	return sess.PushSteerIfActive(provider.Message{
+	return sess.PushSteerIfActiveFrom(provider.Message{
 		Role:      "user",
 		Content:   text,
 		Metadata:  senderMetadata(msg),
 		Timestamp: time.Now().UnixMilli(),
-	})
+	}, a.isTrustedTurn(msg))
 }
 
 // recoverWebTriple maps a URL `?session=` token (which can be a
@@ -676,6 +704,7 @@ func (a *Agent) SetGroupContext(gc *GroupContext) {
 // understood markdown source.
 func (a *Agent) InjectGroupMessage(ctx context.Context, msg bus.InboundMessage) {
 	sess := a.sessions.Get(sessionTriple(msg, msg.ProjectID))
+	ctx = withMeterSession(ctx, sess.Key())
 	label := msg.SenderName
 	if label == "" {
 		label = "Bot"
@@ -706,6 +735,19 @@ func (a *Agent) SetOwnerUserID(uid string) {
 	a.ownerUserID = uid
 }
 
+// SetAgentOwnerID records agents.user_id, the account that owns the agent.
+func (a *Agent) SetAgentOwnerID(uid string) { a.agentOwnerID = uid }
+
+// trustOwnerID is the user treated as the agent's owner for operator
+// trust: the real owner, or — on legacy installs without one — the
+// UserSpace user.
+func (a *Agent) trustOwnerID() string {
+	if a.agentOwnerID != "" {
+		return a.agentOwnerID
+	}
+	return a.ownerUserID
+}
+
 // OwnerUserID returns the agent's owning user ID — the user that
 // created / owns this agent. Exposed so callers that mint records
 // on the user's behalf (e.g. /goal slash) can stamp ownership
@@ -725,6 +767,16 @@ func (a *Agent) SetQuotaStore(qs usage.QuotaStore) { a.quotaStore = qs }
 // owner has exceeded their billing quota. Returns "" when the request
 // should proceed (no quota, unlimited, or still under limit).
 func (a *Agent) checkQuota(ctx context.Context) string {
+	// Billing hold: an external billing system (e.g. a hosted FastClaw
+	// Cloud) can hold the account that pays for this agent — its real
+	// owner — when its balance runs out. Every channel stops here.
+	if a.dataStore != nil {
+		// The hold's reason is the billing system's note; chatters only
+		// get the generic message.
+		if hold, _, err := a.dataStore.GetBillingHold(ctx, a.trustOwnerID()); err == nil && hold {
+			return "Sorry, this service is paused because the account's balance is used up. Please contact your service provider."
+		}
+	}
 	if a.quotaStore == nil || a.meter == nil {
 		return ""
 	}
@@ -736,33 +788,6 @@ func (a *Agent) checkQuota(ctx context.Context) string {
 		status.TokensUsed, status.MonthlyTokenLimit,
 		status.RequestsUsed, status.MonthlyRequestLimit,
 		status.ResetsAt)
-}
-
-// meterTokens records one Chat call's token counts. Safe to call with
-// zero usage (still bumps request_count). Errors are logged but never
-// propagated — metering must not break the chat path. The agent's
-// configured model string carries the provider prefix when a per-agent
-// override is set; we split it so the meter stores provider and model
-// in their own columns rather than mashing them together.
-// durationMs is the wall-clock time of the LLM call; pass 0 when not
-// measured (the daily bucket doesn't use it, only the log table).
-func (a *Agent) meterTokens(ctx context.Context, sessionKey string, u provider.Usage, durationMs int64) {
-	if a.meter == nil {
-		return
-	}
-	prov, mdl := provider.SplitProviderModel(a.model)
-	t := usage.Tokens{
-		Input:         u.InputTokens,
-		Output:        u.OutputTokens,
-		CacheRead:     u.CacheReadTokens,
-		CacheCreation: u.CacheCreationTokens,
-	}
-	if err := a.meter.RecordTokens(ctx, a.ownerUserID, a.agentID, sessionKey, prov, mdl, t); err != nil {
-		slog.Warn("meter record failed", "agent", a.name, "error", err)
-	}
-	if err := a.meter.RecordTokenLog(ctx, a.ownerUserID, a.agentID, sessionKey, prov, mdl, t, durationMs); err != nil {
-		slog.Warn("meter log failed", "agent", a.name, "error", err)
-	}
 }
 
 // streamChatToResponse is a drop-in replacement for provider.Chat that
@@ -790,17 +815,19 @@ func (a *Agent) streamChatToResponseQuiet(ctx context.Context, messages []provid
 }
 
 func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []provider.Message, tools []provider.Tool, emitDeltas bool) (*provider.Response, error) {
-	sr, err := a.provider.ChatStream(ctx, messages, tools, a.model, a.maxTokens, a.temperature)
+	sr, err := a.provider.ChatStream(ctx, messages, tools, a.model, a.effectiveMaxTokens(), a.temperature)
 	if err != nil {
 		return nil, err
 	}
 	var (
 		contentBuilder strings.Builder
 		toolCalls      []provider.ToolCall
+		truncated      bool
 		thinking       string
 		thinkingSig    string
 		rawAssistant   json.RawMessage
 		streamUsage    provider.Usage
+		gate           deltaGate // tool-call markup never streams
 	)
 	for {
 		chunk, ok := sr.Next()
@@ -816,14 +843,17 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 				// that only know about the legacy `content` event
 				// ignore unknown types and rely on the final
 				// emit (caller's responsibility) instead.
-				emitEvent(ctx, ChatEvent{
-					Type: "content_delta",
-					Data: map[string]any{"delta": chunk.Content},
-				})
+				if d := gate.Push(chunk.Content); d != "" {
+					emitEvent(ctx, ChatEvent{
+						Type: "content_delta",
+						Data: map[string]any{"delta": d},
+					})
+				}
 			}
 		}
 		if chunk.Done {
 			toolCalls = chunk.ToolCalls
+			truncated = chunk.Truncated
 			if chunk.Thinking != "" {
 				thinking = chunk.Thinking
 			}
@@ -841,6 +871,11 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 	}
 	if err := sr.Err(); err != nil {
 		return nil, err
+	}
+	if emitDeltas {
+		if d := gate.Flush(); d != "" {
+			emitEvent(ctx, ChatEvent{Type: "content_delta", Data: map[string]any{"delta": d}})
+		}
 	}
 	// Mirror what AnthropicProvider.parseSSE does when no
 	// RawAssistant was emitted but we still captured thinking text:
@@ -861,6 +896,7 @@ func (a *Agent) streamChatToResponseWithOptions(ctx context.Context, messages []
 		Thinking:     thinking,
 		Usage:        streamUsage,
 		RawAssistant: rawAssistant,
+		Truncated:    truncated,
 	}, nil
 }
 
@@ -949,6 +985,7 @@ func (a *Agent) sessionHasActiveGoal(ctx context.Context, msg bus.InboundMessage
 		return false
 	}
 	sess := a.sessions.Get(sessionTriple(msg, msg.ProjectID))
+	ctx = withMeterSession(ctx, sess.Key())
 	if sess == nil {
 		return false
 	}
@@ -968,8 +1005,11 @@ func (a *Agent) sessionHasActiveGoal(ctx context.Context, msg bus.InboundMessage
 // empty text part — some upstreams reject content-less wire messages.
 func buildUserMessage(msg bus.InboundMessage) provider.Message {
 	origin := provider.OriginUser
-	if msg.Source == bus.SourceGoalContext {
+	switch msg.Source {
+	case bus.SourceGoalContext:
 		origin = provider.OriginGoalContext
+	case bus.SourceConnector:
+		origin = provider.OriginConnector
 	}
 	// IM DMs are not prefixed with `[SenderName]:` — there's only one
 	// chatter per DM, the sender is already surfaced as a per-turn
@@ -1021,8 +1061,19 @@ func (a *Agent) RegisterWebSearchChain(chain *toolproviders.Chain) {
 }
 
 // RegisterImageGenChain exposes the image_gen tool to this agent.
+// The pictures are stored in the calling chat's workspace.
 func (a *Agent) RegisterImageGenChain(chain *toolproviders.Chain) {
-	tools.RegisterImageGenChain(a.registry, chain)
+	tools.RegisterImageGenChain(a.registry, chain, &tools.ImageFiles{
+		Save: func(ctx context.Context, sessionID, projectID, name string, data []byte, contentType string) (string, error) {
+			url := "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data)
+			names := a.WriteSessionAttachments(ctx, sessionID, projectID, []Attachment{{URL: url, Name: name}})
+			if len(names) == 0 {
+				return "", errors.New("workspace write failed")
+			}
+			return names[0], nil
+		},
+		Load: a.loadSessionFile,
+	})
 }
 
 // RegisterWebFetchChain swaps the agent's web_fetch backend for a
@@ -1061,9 +1112,36 @@ func (a *Agent) WebChatHistory(sessionId string) []map[string]any {
 	}
 	resolved := a.sessions.ResolveSessionKey(sessionId)
 	sess := a.sessions.GetByKey(resolved)
-	msgs := sess.ArchivedMessages()
+	return webHistoryEntries(sess.ArchivedMessages())
+}
+
+// WebChatHistoryPage returns one page of chat history ending before the
+// cursor, read straight from the archive so a long conversation opens as
+// fast as a short one. before < 0 asks for the newest page; the returned
+// start is the cursor for the next older page. ok is false when the
+// session has no paged archive and the caller should page
+// WebChatHistory in memory instead.
+func (a *Agent) WebChatHistoryPage(sessionId string, before int64, limit int) (history []map[string]any, start int64, hasMore, ok bool) {
+	if sessionId == "" {
+		sessionId = "web-ui"
+	}
+	resolved := a.sessions.ResolveSessionKey(sessionId)
+	msgs, start, hasMore, ok := a.sessions.ArchivedMessagesPage(resolved, before, limit)
+	if !ok {
+		return nil, 0, false, false
+	}
+	return webHistoryEntries(msgs), start, hasMore, true
+}
+
+// webHistoryEntries converts archived messages into the chat UI's
+// history shape, dropping runtime-injected and empty messages.
+func webHistoryEntries(msgs []provider.Message) []map[string]any {
 	var history []map[string]any
+	var groupTurnID string
 	for _, m := range msgs {
+		if value, ok := m.Metadata["groupTurnId"].(string); ok && value != "" {
+			groupTurnID = value
+		}
 		// Hide runtime-injected messages (currently only goal_context
 		// continuations). They live in the session for the LLM's
 		// benefit; surfacing them to the user would expose audit
@@ -1103,6 +1181,9 @@ func (a *Agent) WebChatHistory(sessionId string) []map[string]any {
 				continue
 			}
 			entry := map[string]any{"role": "user", "content": text}
+			if m.Timestamp > 0 {
+				entry["timestamp"] = m.Timestamp
+			}
 			if len(imageURLs) > 0 {
 				entry["imageUrls"] = imageURLs
 			}
@@ -1118,9 +1199,21 @@ func (a *Agent) WebChatHistory(sessionId string) []map[string]any {
 					entry["senderChannel"] = v
 				}
 			}
+			if value, ok := m.Metadata["groupTurnId"].(string); ok && value != "" {
+				entry["groupTurnId"] = value
+			}
+			if from, ok := m.Metadata["privateFrom"].(map[string]any); ok {
+				entry["privateFrom"] = from
+			}
 			history = append(history, entry)
 		case "assistant":
 			entry := map[string]any{"role": "assistant"}
+			if groupTurnID != "" {
+				entry["groupTurnId"] = groupTurnID
+			}
+			if m.Timestamp > 0 {
+				entry["timestamp"] = m.Timestamp
+			}
 			if m.Content != "" {
 				entry["content"] = m.Content
 			}
@@ -1153,6 +1246,9 @@ func (a *Agent) WebChatHistory(sessionId string) []map[string]any {
 				"name":       m.Name,
 				"toolCallId": m.ToolCallID,
 			}
+			if m.Timestamp > 0 {
+				entry["timestamp"] = m.Timestamp
+			}
 			if len(m.Metadata) > 0 {
 				entry["metadata"] = m.Metadata
 			}
@@ -1165,6 +1261,12 @@ func (a *Agent) WebChatHistory(sessionId string) []map[string]any {
 // WebChatSessions returns a list of web chat sessions with metadata.
 func (a *Agent) WebChatSessions() []session.WebSession {
 	return a.sessions.ListWebSessions()
+}
+
+// SessionTurnActive reports whether a turn is running in the session
+// with this key, whichever channel started it (web, IM, cron).
+func (a *Agent) SessionTurnActive(sessionKey string) bool {
+	return a.sessions.TurnActive(sessionKey)
 }
 
 // DeleteWebChatSession removes a chat session (any channel) by the URL
@@ -1345,10 +1447,17 @@ func filepathDir(p string) string {
 // LLMs honor structured params framed as a separate document
 // section much more reliably than as inline prose.
 func renderClientParams(params map[string]any) string {
-	if len(params) == 0 {
+	publicParams := make(map[string]any, len(params))
+	for key, value := range params {
+		if strings.HasPrefix(key, "__fastclaw") {
+			continue
+		}
+		publicParams[key] = value
+	}
+	if len(publicParams) == 0 {
 		return ""
 	}
-	blob, err := json.MarshalIndent(params, "", "  ")
+	blob, err := json.MarshalIndent(publicParams, "", "  ")
 	if err != nil {
 		return ""
 	}
@@ -1366,6 +1475,43 @@ func renderClientParams(params map[string]any) string {
 		"The user's client app submitted these parameters alongside " +
 		"the message. Forward them to whichever tool / skill you call.\n\n" +
 		"```json\n" + string(blob) + "\n```"
+}
+
+func groupContextFromParams(params map[string]any) *GroupContext {
+	raw, ok := params["__fastclawGroupChat"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	botUsername, _ := raw["botUsername"].(string)
+	botUsername = strings.TrimSpace(botUsername)
+	if botUsername == "" {
+		return nil
+	}
+	var teammates []string
+	switch values := raw["teammates"].(type) {
+	case []string:
+		teammates = append(teammates, values...)
+	case []any:
+		for _, value := range values {
+			if name, ok := value.(string); ok && strings.TrimSpace(name) != "" {
+				teammates = append(teammates, strings.TrimSpace(name))
+			}
+		}
+	}
+	instruction, _ := raw["instruction"].(string)
+	return &GroupContext{BotUsername: botUsername, Teammates: teammates, Instruction: instruction}
+}
+
+func applyInternalMessageMetadata(message *provider.Message, params map[string]any) {
+	turnID, _ := params["__fastclawGroupTurnId"].(string)
+	turnID = strings.TrimSpace(turnID)
+	if turnID == "" {
+		return
+	}
+	if message.Metadata == nil {
+		message.Metadata = map[string]any{}
+	}
+	message.Metadata["groupTurnId"] = turnID
 }
 
 // stripSenderPrefix removes the leading "\[name\]: " (or unescaped
@@ -1402,6 +1548,11 @@ func stripSenderPrefix(text, senderName string) string {
 // LLM payload. The nickname is still funneled to the LLM via the
 // `\[nickname\]: ` prefix on Message.Content (set by callers).
 func senderMetadata(msg bus.InboundMessage) map[string]any {
+	// A private message from another agent (message_agent) keeps its
+	// source so the recipient's chat can label the turn.
+	if from, ok := msg.Params[PrivateFromParamKey].(map[string]any); ok && msg.SenderName == "" {
+		return map[string]any{"privateFrom": from}
+	}
 	if msg.SenderName == "" {
 		return nil
 	}
@@ -1535,46 +1686,53 @@ func renderChatbotPersistenceReminder(mode, displayName, userMD, memoryMD string
 }
 
 // renderChannelHints emits per-turn protocol notes that the LLM can
-// only honor if it knows about them. Today there's exactly one: IM
-// channels with a single-message-per-bubble UI accept the
-// channels.SplitMessageMarker token as "split this reply into multiple
-// bubbles." The marker constant is colocated with the splitter in
-// internal/channels/base.go so changing the wire token only touches
-// one place; the actual split happens in the channels manager's
-// dispatcher, uniformly across all IM adapters.
+// only honor if it knows about them. Web and IM chat surfaces accept
+// the channels.SplitMessageMarker token as "split this reply into
+// multiple bubbles." The marker constant is colocated with the splitter
+// in internal/channels/base.go so changing the wire token only touches
+// one place. IM adapters split during dispatch; the web client splits
+// the stored reply while rendering it.
 //
-// `splitEnabled` is the per-agent toggle. When false (the default) we
+// `splitEnabled` is the per-agent toggle (on by default). When false we
 // skip the hint so the LLM never learns the marker — and the dispatcher
 // collapses any stray marker back to a newline. The two branches must
 // stay in lockstep.
 //
-// Returns "" for non-IM channels (web, api) so they don't waste tokens
-// on a hint the chatter wouldn't perceive — web renders one bubble per
-// chat-message anyway.
+// Returns "" for non-chat transports such as API calls, where inserting
+// a UI control token into the response would be surprising — unless the
+// API caller said it relays the reply into a chat (msg.ChatReply).
 func renderChannelHints(msg bus.InboundMessage, splitEnabled bool) string {
-	if !splitEnabled || !isIMChannel(msg.Channel) {
+	if !splitEnabled || (msg.Channel != "web" && !isIMChannel(msg.Channel) && !msg.ChatReply) {
 		return ""
 	}
-	// Sample alone is enough — the LLM picks up the protocol from one
-	// well-formed example without us listing every rule.
 	return "## Reply Format\n\n" +
-		"This channel renders one chat bubble per message. To split your " +
-		"reply into separate bubbles, write `" + channels.SplitMessageMarker +
-		"` on its own line between the parts. Each part is sent as a " +
-		"distinct message in order.\n\n" +
-		"Use this when a short, conversational, multi-beat reply reads more " +
-		"naturally than one long block (e.g. \"好。\\n" + channels.SplitMessageMarker +
-		"\\n第一条先到了。\\n" + channels.SplitMessageMarker + "\\n第二条在这。\"). " +
-		"For a single coherent answer, just reply normally — no marker needed."
+		"Reply like a capable person in a messaging app: answer directly, in " +
+		"the chatter's language, as plain conversational text.\n\n" +
+		"A simple answer is one compact message. A richer answer is usually 2–4 " +
+		"separate chat bubbles, never more than 4, instead of one long message. " +
+		"Each bubble carries one conversational beat in 1–2 short sentences.\n\n" +
+		"Write `" + channels.SplitMessageMarker + "` on its own line between " +
+		"bubbles. Each part is delivered as a distinct message in order, for " +
+		"example: \"有结果了。\\n" + channels.SplitMessageMarker +
+		"\\nidoubi 是一位独立开发者。\\n" + channels.SplitMessageMarker +
+		"\\n他主要在做 AI 应用。\"\n\n" +
+		"Avoid headings, nested lists, bold section labels, repeated " +
+		"introductions, and generic offers to do more — say the few things that " +
+		"matter instead of cataloguing everything. Keep code blocks, tables, " +
+		"long quotes, and tightly coupled structured content together in one " +
+		"bubble; only split their conversational framing. Only end without a " +
+		"tool call once the task is actually finished or you need the user's " +
+		"input — never stop mid-task with a \"working on it / give me a few " +
+		"minutes\" bubble."
 }
 
 // isIMChannel returns true for channels with single-message-per-bubble
 // UX where splitting one logical reply into multiple sequential
-// messages reads naturally. Web/API channels render long replies in
-// place — splitting there adds nothing.
+// messages reads naturally. Web is handled separately because its
+// React renderer understands the same marker; API responses do not.
 func isIMChannel(channel string) bool {
 	switch channel {
-	case "wechat", "telegram", "discord", "slack", "line", "feishu":
+	case "wechat", "telegram", "discord", "slack", "line", "feishu", "wecom", "whatsapp", "imessage":
 		return true
 	}
 	return false
@@ -1595,6 +1753,9 @@ func isIMChannel(channel string) bool {
 // Returns "" for web chats and any other caller that doesn't populate
 // SenderName, so we don't waste tokens.
 func renderSender(msg bus.InboundMessage) string {
+	if speaker := renderSpeaker(msg.Params); speaker != "" {
+		return speaker
+	}
 	if msg.SenderName == "" {
 		return ""
 	}
@@ -1610,6 +1771,37 @@ func renderSender(msg bus.InboundMessage) string {
 	}
 	if msg.PeerKind != "" {
 		fmt.Fprintf(&b, "- peer_kind: %s\n", msg.PeerKind)
+	}
+	return b.String()
+}
+
+// SpeakerParamKey is the internal params key carrying the group-chat
+// speaker an API caller named in `params.speaker`. Like every
+// __fastclaw key it is hidden from the Client Parameters block.
+const SpeakerParamKey = "__fastclawSpeaker"
+
+// renderSpeaker renders the API caller's group-chat speaker
+// ({"id": "...", "name": "..."}) as per-turn context. It lives only in
+// this turn's prompt — never in session history — and grants nothing:
+// the id is the calling app's user id, not a FastClaw identity.
+func renderSpeaker(params map[string]any) string {
+	raw, ok := params[SpeakerParamKey].(map[string]any)
+	if !ok {
+		return ""
+	}
+	id, _ := raw["id"].(string)
+	name, _ := raw["name"].(string)
+	id, name = strings.TrimSpace(id), strings.TrimSpace(name)
+	if id == "" && name == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("## Current Speaker\n\nThis conversation has several participants. The latest user turn was sent by:\n")
+	if name != "" {
+		fmt.Fprintf(&b, "- name: %s\n", name)
+	}
+	if id != "" {
+		fmt.Fprintf(&b, "- id: %s\n", id)
 	}
 	return b.String()
 }
@@ -1663,11 +1855,6 @@ func planModeNudge() string {
 		"That's the only way the execution turn stays inside its " +
 		"iteration budget; trying to do all of it directly will burn the " +
 		"cap on exploration and never reach synthesis.\n\n" +
-		"Your VERY FIRST execution action (next turn) should be " +
-		"`write_file('todo.md', <plan as - [ ] items>)` so the user sees " +
-		"a live progress panel as you work. Mention this in the plan as " +
-		"an explicit Step 0 (or fold it into Step 1) — the UI requires " +
-		"the file to render anything.\n\n" +
 		"Output a numbered plan with 3-7 steps. Each step is one or two " +
 		"sentences describing the action plus the tool you'll use, e.g. " +
 		"\"Step 3: Use `delegate_task` to find 10 solo insurance agents in " +
@@ -1725,9 +1912,11 @@ func buildToolCatalogForPlan(toolDefs []provider.Tool) string {
 func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) string {
 	chatterUID := a.chatterUserID(msg)
 	ctx = sandbox.WithUserID(ctx, chatterUID)
+	ctx = sandbox.WithSkillOwner(ctx, a.agentOwnerID)
 	ctx = store.WithChatterUserID(ctx, chatterUID)
 	ctx = store.WithChannel(ctx, msg.Channel)
 	sess := a.sessions.Get(sessionTriple(msg, msg.ProjectID))
+	ctx = withMeterSession(ctx, sess.Key())
 	// Session.ctx() builds its OWN context from session-held fields
 	// rather than inheriting the caller's ctx — without binding the
 	// chatter onto sess itself, the WithChatterUserID we just stamped
@@ -1743,6 +1932,9 @@ func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) stri
 	// the user's next turn — which matches the plan-mode contract
 	// (review the plan, then reply to execute).
 	sess.BeginTurn()
+	if a.isTrustedTurn(msg) {
+		sess.MarkTurnTrusted()
+	}
 	defer a.flushLeftoverSteer(sess)
 	defer padOrphanToolResults(sess)
 
@@ -1750,16 +1942,20 @@ func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) stri
 	// + IM-bridge payloads (PhotoURL / PhotoURLs) land in session
 	// history the same way they would on a non-plan turn.
 	userMsg := buildUserMessage(msg)
+	applyInternalMessageMetadata(&userMsg, msg.Params)
 	sess.Append(userMsg)
 
 	if a.provider == nil {
 		noProviderMsg := "Agent is not configured with a usable LLM provider. Check that cfg.Providers contains the prefix referenced by model `" + a.model + "`."
-		emitEvent(ctx, ChatEvent{Type: "error", Data: map[string]any{"message": noProviderMsg}})
+		emitEvent(ctx, ChatEvent{Type: "error", Data: map[string]any{
+			"code":    chatErrorCodeLLMProviderNotConfigured,
+			"message": noProviderMsg,
+		}})
 		emitEvent(ctx, ChatEvent{Type: "done"})
 		return noProviderMsg
 	}
 
-	systemPrompt := a.ctxBuilder.BuildSystemPromptAs(chatterUID, a.memory.WithUserID(chatterUID))
+	systemPrompt := a.ctxBuilder.BuildSystemPromptAsWithGroup(chatterUID, a.memory.WithUserID(chatterUID), a.isTrustedTurn(msg), groupContextFromParams(msg.Params))
 	knowledgeMeta := knowledgeMetadata(extractKnowledgeCitationSources(systemPrompt))
 	a.logSystemPromptFingerprint(msg.Channel, msg.ChatID, chatterUID, systemPrompt)
 	// Tool catalog injection: plan mode passes tools=nil to the LLM so
@@ -1777,7 +1973,7 @@ func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) stri
 	if catalog != "" {
 		messages = append(messages, provider.Message{Role: "system", Content: catalog})
 	}
-	messages = append(messages, withConversationGapContext(sess.GetMessages())...)
+	messages = append(messages, withConversationGapContext(withoutTurnErrorMessages(modelMessagesWithRecentImages(sess.GetMessages())))...)
 	if a.piiScrubEnabled {
 		messages = privacy.ScrubMessages(messages)
 	}
@@ -1794,7 +1990,7 @@ func (a *Agent) handlePlanMode(ctx context.Context, msg bus.InboundMessage) stri
 		emitEvent(ctx, ChatEvent{Type: "done"})
 		return "Sorry, I couldn't draft the plan — the LLM call failed."
 	}
-	a.meterTokens(ctx, sess.Key(), resp.Usage, 0)
+	a.meterTokens(ctx, sess.Key(), a.model, resp.Usage, 0)
 
 	planMeta := mergeMetadata(map[string]any{"planMode": true}, knowledgeMeta)
 	sess.Append(provider.Message{
@@ -1846,18 +2042,41 @@ func (a *Agent) flushLeftoverSteer(sess *session.Session) {
 	}
 }
 
-// llmRetry wraps an LLM call with retry logic for transient errors (network
-// glitches, server 5xx, EOF). Context cancellation / deadline exceeded are
-// treated as terminal — there's no point retrying when the caller has gone
-// away or the deadline has passed. Uses exponential backoff (1s, 4s, 9s)
-// across up to wechatLLMRetryAttempts calls.
+// llmRetry wraps an LLM call with retry logic for transient failures:
+// network errors, upstream timeouts, 408/409/425/429 and 5xx. Permanent
+// failures (bad request, auth, model not found, payload too large) fail
+// fast — repeating them cannot succeed.
+//
+// Only the CALLER's context ending (Stop, shutdown, the turn deadline)
+// is terminal. Checking errors.Is(err, context.DeadlineExceeded) is not
+// enough: net/http's "timeout awaiting response headers" also matches
+// it, and treating that as terminal ended whole turns on one slow
+// upstream response instead of retrying it.
+//
+// Backoff doubles from 2s up to 30s across llmRetryAttempts calls
+// (≈2 minutes of waiting in total), so a provider blip or a restarting
+// local gateway is ridden out without the user having to type
+// "continue". onRetry, when non-nil, is told about each retry so the
+// caller can surface it.
 //
 // The label argument is used for structured logging (typically a.name).
-const llmRetryAttempts = 3
+const llmRetryAttempts = 6
+
+// slowStreamEOFThreshold distinguishes a genuine quick network blip from a
+// slow generation that got cut off mid-stream by an upstream gateway/timeout
+// or hidden max_tokens drop (e.g. a 30-90s request returning an empty 200 EOF).
+// Blindly retrying the identical prompt 6 times wastes minutes; after
+// maxSlowStreamEOFAttempts we return so the loop can nudge the model to break
+// the step into smaller chunks. A var so tests can shrink it.
+var slowStreamEOFThreshold = 20 * time.Second
+
+const maxSlowStreamEOFAttempts = 2
 
 func llmRetry(ctx context.Context, label string, fn func(context.Context) (*provider.Response, error)) (*provider.Response, error) {
 	var lastErr error
+	slowEOFs := 0
 	for attempt := 1; attempt <= llmRetryAttempts; attempt++ {
+		attemptStart := time.Now()
 		resp, err := fn(ctx)
 		if err == nil {
 			if attempt > 1 {
@@ -1867,17 +2086,37 @@ func llmRetry(ctx context.Context, label string, fn func(context.Context) (*prov
 			return resp, nil
 		}
 		lastErr = err
+		elapsed := time.Since(attemptStart)
 
-		// Context errors are terminal — don't retry.
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		// The caller gave up (Stop / shutdown / turn deadline): terminal.
+		if ctx.Err() != nil {
 			return nil, err
+		}
+		if !isRetryableLLMError(err) {
+			slog.Warn("LLM call failed with a permanent error, not retrying",
+				"agent", label, "attempt", attempt, "error", err)
+			return nil, err
+		}
+		if isPrematureStreamEOF(err) && elapsed >= slowStreamEOFThreshold {
+			slowEOFs++
+			if slowEOFs >= maxSlowStreamEOFAttempts {
+				slog.Warn("LLM stream cut off repeatedly after slow generation — handing back to loop for chunked retry",
+					"agent", label, "attempt", attempt, "elapsed", elapsed, "error", err)
+				return nil, err
+			}
 		}
 
 		if attempt < llmRetryAttempts {
-			backoff := time.Duration(attempt*attempt) * time.Second // 1s, 4s, 9s
+			backoff := llmRetryBackoff(attempt)
 			slog.Warn("LLM call failed, retrying",
 				"agent", label, "attempt", attempt,
 				"max", llmRetryAttempts, "backoff", backoff, "error", err)
+			emitEvent(ctx, ChatEvent{Type: "status", Data: map[string]any{
+				"phase":       "retrying",
+				"attempt":     attempt + 1,
+				"maxAttempts": llmRetryAttempts,
+				"error":       err.Error(),
+			}})
 			select {
 			case <-time.After(backoff):
 			case <-ctx.Done():
@@ -1890,17 +2129,335 @@ func llmRetry(ctx context.Context, label string, fn func(context.Context) (*prov
 	return nil, lastErr
 }
 
-// sameToolFailStreakLimit and softDeadlineFraction gate the two stall-
-// prevention mechanisms added per fastclaw-timeout-error-root-cause-
-// analysis.md (P0.1 / P1). sameToolFailStreakLimit is intentionally
-// tighter than the pre-existing allFailedRounds/failedRoundsLimit (3):
-// "the same tool failed twice in a row, even with different arguments"
-// is a stronger unproductive-loop signal than "some tool in the round
-// failed", and should trip sooner. softDeadlineFraction leaves ~20% of
-// the turn's wall-time budget as headroom for one more full LLM
-// round-trip + response after the wrap-up nudge fires.
-const sameToolFailStreakLimit = 2
+// llmRetryBackoff is 2s, 4s, 8s, 16s, 30s, 30s… for attempt 1, 2, 3, …
+// A var so tests can shrink it.
+var llmRetryBackoff = func(attempt int) time.Duration {
+	d := time.Duration(1<<attempt) * time.Second
+	if d > 30*time.Second {
+		d = 30 * time.Second
+	}
+	return d
+}
+
+// apiErrorStatusRe pulls the HTTP status out of the providers'
+// "API error <status>: <body>" errors.
+var apiErrorStatusRe = regexp.MustCompile(`API error (\d{3})\b`)
+
+// isRetryableLLMError reports whether an LLM call error is worth
+// retrying. Errors without an HTTP status (connection refused/reset,
+// EOF, header or read timeouts, a stream that died mid-way) are
+// transient by nature; with a status, only 408/409/425/429 and 5xx are.
+func isRetryableLLMError(err error) bool {
+	if provider.IsContextOverflowError(err) {
+		return false
+	}
+	msg := err.Error()
+	// Anthropic SSE stream error events (e.g. "API stream error (invalid_request_error): ...")
+	// carry an error type instead of an HTTP status. Client/auth errors are
+	// permanent; overloaded_error / api_error / rate_limit_error are transient.
+	if strings.Contains(msg, "API stream error (") {
+		lower := strings.ToLower(msg)
+		for _, perm := range []string{"invalid_request_error", "authentication_error", "permission_error", "not_found_error", "request_too_large"} {
+			if strings.Contains(lower, perm) {
+				return false
+			}
+		}
+		return true
+	}
+	m := apiErrorStatusRe.FindStringSubmatch(msg)
+	if m == nil {
+		return true
+	}
+	status, _ := strconv.Atoi(m[1])
+	switch {
+	case status >= 500:
+		return true
+	case status == 408, status == 409, status == 425, status == 429:
+		return true
+	default:
+		return false
+	}
+}
+
+// contextWindow resolves the active model's context window from configured
+// provider metadata, falling back to conservative model-family defaults.
+func (a *Agent) contextWindow() int {
+	provKey, modelID := provider.SplitProviderModel(a.model)
+	if provKey != "" && a.providers != nil {
+		if pc, ok := a.providers[provKey]; ok {
+			for _, m := range pc.Models {
+				if (m.ID == modelID || m.ID == a.model) && m.ContextWindow > 0 {
+					return m.ContextWindow
+				}
+			}
+		}
+	}
+	if a.providers != nil {
+		for _, pc := range a.providers {
+			for _, m := range pc.Models {
+				if (m.ID == modelID || m.ID == a.model) && m.ContextWindow > 0 {
+					return m.ContextWindow
+				}
+			}
+		}
+	}
+	lower := strings.ToLower(modelID)
+	switch {
+	case strings.Contains(lower, "claude"), strings.Contains(lower, "gemini"):
+		return 200000
+	case strings.Contains(lower, "gpt-5"), strings.Contains(lower, "gpt-4"),
+		strings.Contains(lower, "o1"), strings.Contains(lower, "o3"),
+		strings.Contains(lower, "o4"), strings.Contains(lower, "deepseek"),
+		strings.Contains(lower, "qwen"), strings.Contains(lower, "minimax"):
+		return 128000
+	default:
+		return DefaultContextWindow
+	}
+}
+
+// effectiveMaxTokens returns the output token budget for the active model.
+// Modern reasoning/coding models (Claude 4/5, GPT-5, o1/o3/o4, Gemini 2.5/3)
+// count thinking tokens against max_tokens, so legacy 8192 defaults routinely
+// truncate before the model finishes a single write_file tool call (and some
+// OpenAI-compat proxies drop truncated thinking responses as empty 200 EOFs).
+// Lift legacy <=8192 defaults to 16384 for those families while honoring higher
+// configured values and leaving lower-ceiling models untouched.
+func (a *Agent) effectiveMaxTokens() int {
+	maxTok := a.maxTokens
+	provKey, modelID := provider.SplitProviderModel(a.model)
+	if a.providers != nil {
+		if provKey != "" {
+			if pc, ok := a.providers[provKey]; ok {
+				for _, m := range pc.Models {
+					if (m.ID == modelID || m.ID == a.model) && m.MaxTokens > maxTok {
+						maxTok = m.MaxTokens
+					}
+				}
+			}
+		}
+	}
+	if maxTok <= 0 {
+		maxTok = 16384
+	}
+	lower := strings.ToLower(modelID)
+	highCeiling := strings.Contains(lower, "claude-opus") ||
+		strings.Contains(lower, "claude-sonnet") ||
+		strings.Contains(lower, "claude-haiku-4") ||
+		strings.Contains(lower, "gpt-5") ||
+		strings.HasPrefix(lower, "o1") ||
+		strings.HasPrefix(lower, "o3") ||
+		strings.HasPrefix(lower, "o4") ||
+		strings.Contains(lower, "gemini-2.5") ||
+		strings.Contains(lower, "gemini-3")
+	if highCeiling && maxTok <= 8192 {
+		return 16384
+	}
+	return maxTok
+}
+
+func (a *Agent) compactionThreshold() int {
+	return CompactionThresholdForWindow(a.contextWindow(), a.effectiveMaxTokens())
+}
+
+func renderTurnTimeContext(loc *time.Location) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	now := time.Now().In(loc)
+	return fmt.Sprintf("Current date/time: %s (%s, %s).",
+		now.Format("2006-01-02 15:04:05 -0700"), now.Weekday().String(), now.Location().String())
+}
+
+// excludeTool returns a copy of defs without toolName. Used when a single tool
+// hits its consecutive-failure streak so the model stops hammering the broken
+// tool while keeping unrelated healthy tools (read_file, write_file, exec, etc.)
+// available to finish the task.
+func excludeTool(defs []provider.Tool, toolName string) []provider.Tool {
+	if len(defs) == 0 || toolName == "" {
+		return defs
+	}
+	out := make([]provider.Tool, 0, len(defs))
+	for _, d := range defs {
+		if d.Function.Name == toolName {
+			continue
+		}
+		out = append(out, d)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+const maxOverflowCompactionRetries = 2
+
+// sameToolFailStreakLimit, shellToolFailStreakLimit, and softDeadlineFraction
+// gate the stall-prevention mechanisms in the agent loop.
+//
+// Shell tools (exec / host_exec) legitimately hit 2-4 consecutive non-zero
+// exit codes while probing an unfamiliar container (e.g. Alpine vs Debian),
+// installing dependencies, or iterating on a script. Cutting off ALL tools
+// after just 2 shell errors broke long coding/rendering tasks mid-setup, so
+// shell tools get a higher consecutive-failure allowance while single-purpose
+// tools (web_fetch, connectors, etc.) converge faster.
+const sameToolFailStreakLimit = 3
+const shellToolFailStreakLimit = 5
 const softDeadlineFraction = 0.20
+
+func failStreakLimitForTool(toolName string) int {
+	switch toolName {
+	case "exec", tools.HostExecToolName:
+		return shellToolFailStreakLimit
+	default:
+		return sameToolFailStreakLimit
+	}
+}
+
+const maxUnfinishedHandoffRetries = 2
+
+// lastParagraph returns the final non-empty paragraph/line of s.
+func lastParagraph(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(lines[i]); line != "" {
+			return line
+		}
+	}
+	return s
+}
+
+// looksLikeUnfinishedHandoff detects a response where the model emitted a
+// "starting now / give me a few minutes" progress line with NO tool calls.
+// In a request-response agent loop, returning text without a tool call ends
+// the turn immediately — nothing runs in the background or wakes the model up
+// later, forcing the user to ping "done yet?" to trigger every next step.
+//
+// Deliberately conservative to avoid false positives on real final answers:
+// ignores replies that ask a question, include fenced code or /workspace/
+// deliverables, or clearly report completion/failure without promising work.
+func looksLikeUnfinishedHandoff(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return false
+	}
+	// Delivering workspace artifacts or code blocks is a real answer, not a stub.
+	if strings.Contains(trimmed, "/workspace/") || strings.Contains(trimmed, "```") {
+		return false
+	}
+	tail := lastParagraph(trimmed)
+	if tail == "" {
+		return false
+	}
+	// If the model is asking the user a question, wait for the user.
+	if strings.ContainsAny(tail, "?？") || strings.HasSuffix(trimmed, "?") || strings.HasSuffix(trimmed, "？") {
+		return false
+	}
+	// Long single-paragraph essays aren't progress stubs.
+	if len([]rune(tail)) > 220 {
+		return false
+	}
+	lowerTail := strings.ToLower(tail)
+
+	// Explicit "wait / give me a few minutes / starting now" phrases always
+	// signal an unfinished handoff even if earlier text mentioned setup steps.
+	zhPatterns := []string{
+		"给我几分钟",
+		"等我几分钟",
+		"稍等几分钟",
+		"等我一下",
+		"稍等一下",
+		"请稍等",
+		"稍候",
+		"马上就好",
+		"现在开始",
+		"马上开始",
+		"开始渲染",
+		"开始生成",
+		"开始构建",
+		"开始处理",
+		"开始制作",
+		"开始执行",
+		"正在渲染",
+		"正在生成",
+		"正在构建",
+		"正在处理",
+		"正在编译",
+		"正在安装",
+		"正在下载",
+		"正在制作",
+		"完成后告诉你",
+		"做好了告诉你",
+		"好了通知你",
+		"渲染完发你",
+		"弄好发你",
+		"一会发你",
+		"稍后发你",
+	}
+	for _, p := range zhPatterns {
+		if strings.Contains(tail, p) {
+			return true
+		}
+	}
+
+	enPatterns := []string{
+		"give me a few minutes",
+		"give me a minute",
+		"give me a moment",
+		"just a moment",
+		"one moment",
+		"hold on",
+		"hang on",
+		"bear with me",
+		"i'll be right back",
+		"be right back",
+		"i'll let you know",
+		"will let you know",
+		"i'll report back",
+		"check back in",
+		"now building",
+		"now rendering",
+		"now generating",
+		"now installing",
+		"now running",
+		"now creating",
+		"now compiling",
+		"now processing",
+		"starting the render",
+		"starting render",
+		"building the frames",
+		"rendering the frames",
+		"rendering now",
+		"generating now",
+		"working on it now",
+		"let me start",
+		"let me build",
+		"let me render",
+		"let me generate",
+		"let me run",
+		"let me install",
+		"let me check",
+		"let me fix",
+	}
+	for _, p := range enPatterns {
+		if strings.Contains(lowerTail, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func unfinishedHandoffNudge() provider.Message {
+	return provider.Message{
+		Role: "system",
+		Content: "You wrote a progress update without calling any tool. In this runtime, ending a message without a tool call terminates the turn immediately — nothing will continue in the background or wake you up in a few minutes, so the user would have to message you again to make progress. " +
+			"Do NOT stop here: issue the next tool call right now and run the work to completion (increase `exec` `timeout` if needed, e.g. 600s for rendering/installs, and verify the output file exists) before giving your final reply. " +
+			"Only reply without a tool call once the task is actually finished or you genuinely need input from the user.",
+	}
+}
 
 // toolProgressInterval is how often runToolsWithProgress emits a
 // "tool_progress" heartbeat while a tool-execution round is in flight.
@@ -2024,6 +2581,16 @@ func maybeInjectSoftDeadlineWarning(ctx context.Context, turnStart time.Time, me
 	return append(messages, warnMsg), true
 }
 
+// hardToolIterationCeiling bounds a turn when no explicit
+// maxToolIterations is configured. Healthy progress — tool calls that
+// succeed — is not what this budget is for: long tasks (driving a CLI,
+// polling a background job, multi-file edits) legitimately need dozens
+// of rounds. Stuck turns are stopped by the failure guards instead
+// (same-tool fail streak, all-failed rounds, identical-call loop
+// detection) and by the turn's wall-clock deadline. The ceiling is only
+// a backstop against a model that loops forever on "successful" calls.
+const hardToolIterationCeiling = 200
+
 // pendingTodoItems returns the unchecked items in this session's
 // todo.md, or nil when there is no todo file (the common case — most
 // turns never write one).
@@ -2100,6 +2667,16 @@ func todoReconcileNudge(pending []string) provider.Message {
 				"Your previous message above was held back and has NOT been delivered to the user — after resolving the checklist, re-issue your complete final answer so it stands alone; do not trim it to a follow-up or assume the user saw any part of the draft.",
 			len(pending), strings.Join(pending, "; ")),
 	}
+}
+
+// toolIterationLimit is the turn's tool-round budget: the agent's
+// explicit maxToolIterations when set (chatbot mode defaults to 20),
+// otherwise hardToolIterationCeiling.
+func (a *Agent) toolIterationLimit() int {
+	if a.maxToolIterations > 0 {
+		return a.maxToolIterations
+	}
+	return hardToolIterationCeiling
 }
 
 // softIterationFraction is the share of the tool-call budget left when
@@ -2182,7 +2759,18 @@ func (a *Agent) runToolsWithProgress(ctx context.Context, toolCalls []provider.T
 }
 
 // HandleMessage processes an inbound message through the ReAct loop.
+// A regular chatter's reply passes through redact.Text on the way out.
 func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) string {
+	reply := a.handleMessage(ctx, msg)
+	if !a.isTrustedTurn(msg) {
+		reply = redact.Text(reply)
+	}
+	return reply
+}
+
+func (a *Agent) handleMessage(ctx context.Context, msg bus.InboundMessage) string {
+	// A deploy waits for this turn before the process exits (drain).
+	defer drain.Track()()
 	// Check for slash commands first. Empty reply means "handled but
 	// intentionally silent" — /goal foo and /goal resume both fall
 	// through to a streaming continuation that IS the response, so
@@ -2206,6 +2794,24 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		return result.reply
 	}
 
+	// One turn at a time per conversation: wait for the turn already
+	// running on it before loading the history (see session.LockTurn).
+	// Registered first, so it unlocks after every other defer of the
+	// turn has settled the history.
+	{
+		channel, accountID, chatID, _ := sessionTriple(msg, msg.ProjectID)
+		lockedCtx, unlock, err := a.sessions.LockTurn(ctx, channel, accountID, chatID)
+		if err != nil {
+			emitEvent(ctx, ChatEvent{Type: "done"})
+			return ""
+		}
+		ctx = lockedCtx
+		defer unlock()
+	}
+
+	a = a.forkTurn()
+	a.applyTurnModel(ctx)
+
 	// Quota gate: reject the turn early when the agent owner has
 	// exceeded their billing ceiling. Checked before plan-mode and
 	// the main ReAct loop so no LLM tokens are burned.
@@ -2213,6 +2819,15 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": rejection}})
 		emitEvent(ctx, ChatEvent{Type: "done"})
 		return rejection
+	}
+	// Billing hook (docs/usage-metering.md): the paying account may
+	// refuse the turn; its message is the reply. Also starts the turn's
+	// metering scope (turn_id) for every usage event below.
+	ctx, billingRejection := a.beginBillingTurn(ctx, msg)
+	if billingRejection != "" {
+		emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": billingRejection}})
+		emitEvent(ctx, ChatEvent{Type: "done"})
+		return billingRejection
 	}
 
 	// Plan mode short-circuits the ReAct loop: tools off, the model
@@ -2245,6 +2860,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// (where `npx skills add -g -y` writes). Tagging happens before
 	// any sandbox.Get call below so attachments + exec inherit it.
 	ctx = sandbox.WithUserID(ctx, chatterUID)
+	ctx = sandbox.WithSkillOwner(ctx, a.agentOwnerID)
 	// Tag ctx with the chatter so DBStore session writes stamp the
 	// chatter_user_id column (sessions / session_messages /
 	// session_events). user_id stays = UserSpace owner so admin views
@@ -2260,6 +2876,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		"agent", a.name, "channel", msg.Channel, "chat_id", msg.ChatID, "user", chatterUID)
 	a.refreshSkillsFromStore(chatterUID)
 	sess := a.sessions.Get(sessionTriple(msg, msg.ProjectID))
+	ctx = withMeterSession(ctx, sess.Key())
 	// Bind chatter onto sess. Session.ctx() builds its own
 	// context.Background-rooted ctx for store calls, so the
 	// WithChatterUserID we stamped onto the caller ctx above does NOT
@@ -2289,6 +2906,16 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// per-turn chatter's row, not the UserSpace owner — see
 	// Registry.systemFileUserID for the routing rule.
 	a.registry.SetChatterUserID(chatterUID)
+	// The chatter's connected third-party accounts (internal/connectors):
+	// mounted only where they may be used; see mountConnectors.
+	connectorNote := a.mountConnectors(ctx, msg, chatterUID, sess.SessionKey())
+	// MCP servers the chatter added themselves: same turns as their accounts.
+	customMCPNote := a.mountCustomMCP(ctx, msg, chatterUID)
+	// The person's own computers (agl): run_local_agent on 1:1 IM turns
+	// of the person the chat belongs to; see mountLocalAgents.
+	localAgentsNote := a.mountLocalAgents(ctx, msg)
+	// The other FastClaw agents message_agent can reach (roster).
+	agentsNote := a.reachableAgentsNote(ctx, msg)
 
 	// Steering: mark a turn in-flight so messages arriving mid-run are
 	// buffered onto the session (drained between tool iterations below)
@@ -2297,6 +2924,9 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// before padOrphanToolResults so it runs LAST (defers are LIFO) —
 	// orphan padding settles history first.
 	sess.BeginTurn()
+	if a.isTrustedTurn(msg) {
+		sess.MarkTurnTrusted()
+	}
 	defer a.flushLeftoverSteer(sess)
 
 	// Safety net for client-aborted turns: if the loop exits with a
@@ -2320,7 +2950,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: BeforeSystemPrompt, UserID: a.ownerUserID})
 
 	chatterMem := a.memory.WithUserID(chatterUID)
-	systemPrompt := a.ctxBuilder.BuildSystemPromptAs(chatterUID, chatterMem)
+	systemPrompt := a.ctxBuilder.BuildTurnSystemPrompt(chatterUID, chatterMem, a.isTrustedTurn(msg), groupContextFromParams(msg.Params), a.registry.HostWorkDir())
 	knowledgeMeta := knowledgeMetadata(extractKnowledgeCitationSources(systemPrompt))
 	a.logSystemPromptFingerprint(msg.Channel, msg.ChatID, chatterUID, systemPrompt)
 
@@ -2335,13 +2965,20 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// `[SenderName]:` content-prefix policy lives there (group-only;
 	// DMs stay bare to avoid SOUL.md language-bias regressions).
 	userMsg := buildUserMessage(msg)
+	applyInternalMessageMetadata(&userMsg, msg.Params)
 	sess.Append(userMsg)
 
 	// Context compaction: check if session messages are too large
+	compactThreshold := a.compactionThreshold()
 	sessionMsgs := sess.GetMessages()
-	compactResult, err := CompactMessages(ctx, sessionMsgs, a.homePath, a.provider, a.model)
+	compactResult, err := CompactMessagesWithContext(ctx, sessionMsgs, a.homePath, a.provider, a.model, CompactOptions{
+		ThresholdTokens: compactThreshold,
+	})
 	if err != nil {
 		slog.Warn("compaction error", "agent", a.name, "error", err)
+	}
+	if compactResult != nil && compactResult.Usage != nil {
+		a.meterTokens(ctx, sess.Key(), a.model, *compactResult.Usage, 0)
 	}
 	if compactResult != nil && compactResult.Pruned {
 		// Replace session messages with compacted version
@@ -2350,16 +2987,32 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		slog.Info("context compacted", "agent", a.name, "log_file", compactResult.LogFile)
 	}
 
-	messages := make([]provider.Message, 0, len(sessionMsgs)+4)
-	messages = append(messages, provider.Message{Role: "system", Content: systemPrompt})
+	// Keep static systemPrompt at index 0 and per-turn dynamic notes after it
+	// so Anthropic/OpenAI prompt caching hits on the static system prompt across
+	// turns, and in-loop compaction can cleanly rebuild messages with the same prefix.
+	systemPrefix := make([]provider.Message, 0, 10)
+	systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: systemPrompt})
+	systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: renderTurnTimeContext(a.chatterLocation(chatterUID))})
 	if hints := renderChannelHints(msg, a.splitReplies); hints != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: hints})
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: hints})
 	}
 	if senderMsg := renderSender(msg); senderMsg != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: senderMsg})
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: senderMsg})
 	}
 	if paramsMsg := renderClientParams(msg.Params); paramsMsg != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: paramsMsg})
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: paramsMsg})
+	}
+	if connectorNote != "" {
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: connectorNote})
+	}
+	if customMCPNote != "" {
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: customMCPNote})
+	}
+	if agentsNote != "" {
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: agentsNote})
+	}
+	if localAgentsNote != "" {
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: localAgentsNote})
 	}
 	// Persistence reminder — chatbot-only, positioned just before the
 	// session history so recency weight outranks the model's training
@@ -2367,11 +3020,17 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// renderChatbotPersistenceReminder for why this isn't enough to put
 	// in the main system prompt alone.
 	if reminder := renderChatbotPersistenceReminder(a.promptMode, a.displayName, chatterMem.LoadUserFile(), chatterMem.LoadMemory()); reminder != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: reminder})
+		systemPrefix = append(systemPrefix, provider.Message{Role: "system", Content: reminder})
 	}
-	messages = append(messages, withConversationGapContext(sessionMsgs)...)
+	buildLoopMessages := func(hist []provider.Message) []provider.Message {
+		out := make([]provider.Message, 0, len(systemPrefix)+len(hist))
+		out = append(out, systemPrefix...)
+		out = append(out, withConversationGapContext(withoutTurnErrorMessages(modelMessagesWithRecentImages(hist)))...)
+		return out
+	}
+	messages := buildLoopMessages(sessionMsgs)
 
-	toolDefs := a.registry.DefinitionsForMode(builtinAllowForMode(a.promptMode))
+	toolDefs := withoutGroupSideChannels(a.registry.DefinitionsForMode(builtinAllowForMode(a.promptMode)), msg)
 
 	// Loop detection: track consecutive identical tool calls and results.
 	var loopDetector toolLoopDetector
@@ -2384,7 +3043,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// from the next LLM call so the model is forced to produce text
 	// directly instead of burning more rounds chasing dead URLs.
 	allFailedRounds := 0
-	const failedRoundsLimit = 3
+	const failedRoundsLimit = 5
 	// sameToolFailStreak / lastFailedToolName track "the same tool
 	// failed N times in a row, regardless of arguments" — a tighter,
 	// argument-agnostic sibling of allFailedRounds. See
@@ -2421,9 +3080,18 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	// channels.SplitMessageMarker at return time; manager.dispatchOutbound
 	// splits on it (AllowSplit=true) or collapses to newlines otherwise.
 	var replyParts []string
+	outputLimitRetries := 0
+	emptyRetries := 0
+	unfinishedHandoffRetries := 0
+	lastPromptTokens := 0
+	overflowCompactions := 0
+
+	stop := turnStop{reason: stopReasonCap, limit: a.toolIterationLimit(), zh: prefersChinese(msg.Text)}
+	loopWarned := false
+	totalFailedCalls := 0
 
 	// ReAct loop
-	for i := 0; i < a.maxToolIterations; i++ {
+	for i := 0; i < a.toolIterationLimit(); i++ {
 		slog.Info("agent loop iteration",
 			"agent", a.name,
 			"iteration", i+1,
@@ -2431,8 +3099,36 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			"chat_id", msg.ChatID,
 		)
 
+		// Proactive in-loop compaction (Pi-style): long multi-step turns can
+		// accumulate tens of thousands of tokens of tool outputs inside a single
+		// turn. Compact before sending the next request once real prompt usage
+		// or heuristic token count crosses the model's threshold.
+		if i > 0 && a.provider != nil {
+			estTotal := EstimateTokens(messages)
+			if lastPromptTokens >= compactThreshold || estTotal >= compactThreshold {
+				curHist := sess.GetMessages()
+				inLoopRes, compErr := CompactMessagesWithContext(ctx, curHist, a.homePath, a.provider, a.model, CompactOptions{
+					ThresholdTokens:      compactThreshold,
+					LastKnownInputTokens: max(lastPromptTokens, estTotal),
+				})
+				if compErr != nil {
+					slog.Warn("in-loop compaction error", "agent", a.name, "iteration", i+1, "error", compErr)
+				}
+				if inLoopRes != nil && inLoopRes.Usage != nil {
+					a.meterTokens(ctx, sess.Key(), a.model, *inLoopRes.Usage, 0)
+				}
+				if inLoopRes != nil && inLoopRes.Pruned {
+					sess.ReplaceMessages(inLoopRes.Messages)
+					messages = buildLoopMessages(inLoopRes.Messages)
+					lastPromptTokens = 0
+					slog.Info("in-loop context compacted",
+						"agent", a.name, "iteration", i+1, "messages_after", len(inLoopRes.Messages))
+				}
+			}
+		}
+
 		messages, softDeadlineFired = maybeInjectSoftDeadlineWarning(ctx, turnStart, messages, softDeadlineFired)
-		messages, iterBudgetWarned = maybeInjectIterationBudgetWarning(ctx, i, a.maxToolIterations, messages, iterBudgetWarned)
+		messages, iterBudgetWarned = maybeInjectIterationBudgetWarning(ctx, i, a.toolIterationLimit(), messages, iterBudgetWarned)
 
 		// Hook: BeforeModelCall
 		hcBefore := &HookContext{AgentName: a.name, Point: BeforeModelCall, Messages: messages, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID}
@@ -2449,7 +3145,10 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		if a.provider == nil {
 			slog.Error("agent has no provider configured", "agent", a.name, "model", a.model)
 			noProviderMsg := "Agent is not configured with a usable LLM provider. Check that cfg.Providers contains the prefix referenced by model `" + a.model + "`."
-			emitEvent(ctx, ChatEvent{Type: "error", Data: map[string]any{"message": noProviderMsg}})
+			emitEvent(ctx, ChatEvent{Type: "error", Data: map[string]any{
+				"code":    chatErrorCodeLLMProviderNotConfigured,
+				"message": noProviderMsg,
+			}})
 			emitEvent(ctx, ChatEvent{Type: "done"})
 			return noProviderMsg
 		}
@@ -2463,18 +3162,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		// specific signal) so the two nudges don't both fire the same
 		// round.
 		callTools := toolDefs
-		if streakState.streak >= sameToolFailStreakLimit {
-			slog.Warn("same tool failed repeatedly — forcing convergence",
-				"agent", a.name, "tool", streakState.lastFailedTool, "streak", streakState.streak)
-			callTools = nil
-			llmMessages = append(llmMessages, provider.Message{
-				Role: "system",
-				Content: fmt.Sprintf(
-					"The tool %q has failed %d times in a row (even with different arguments). Stop retrying it. Either explain to the user what's blocking it, or answer with what you already know.",
-					streakState.lastFailedTool, streakState.streak,
-				),
-			})
-		} else if allFailedRounds >= failedRoundsLimit {
+		if allFailedRounds >= failedRoundsLimit {
 			slog.Warn("disabling tools after consecutive failed rounds",
 				"agent", a.name, "failed_rounds", allFailedRounds)
 			callTools = nil
@@ -2483,6 +3171,25 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				Content: fmt.Sprintf(
 					"The last %d rounds of tool calls all failed (HTTP errors or empty results). Stop calling tools and answer the user directly with what you know — explain that authoritative sources weren't reachable and provide your best-effort response based on training knowledge, clearly marked as unverified.",
 					allFailedRounds,
+				),
+			})
+		} else if totalFailedCalls >= maxFailedToolCallsPerTurn {
+			slog.Warn("disabling tools after too many failed calls this turn",
+				"agent", a.name, "failed_calls", totalFailedCalls)
+			callTools = nil
+			llmMessages = append(llmMessages, failedCallsBudgetMessage(totalFailedCalls))
+		} else if streakState.streak >= failStreakLimitForTool(streakState.lastFailedTool) {
+			// Isolate only the repeatedly failing tool instead of disabling every
+			// unrelated healthy tool (e.g. a broken web_fetch shouldn't block
+			// read_file / write_file / exec).
+			slog.Warn("same tool failed repeatedly — disabling only that tool for next round",
+				"agent", a.name, "tool", streakState.lastFailedTool, "streak", streakState.streak)
+			callTools = excludeTool(toolDefs, streakState.lastFailedTool)
+			llmMessages = append(llmMessages, provider.Message{
+				Role: "system",
+				Content: fmt.Sprintf(
+					"The tool %q has failed %d times in a row (even with different arguments) and has been disabled for this step. Do not retry it — switch to a different tool/approach, or explain to the user what's blocking it.",
+					streakState.lastFailedTool, streakState.streak,
 				),
 			})
 		}
@@ -2496,6 +3203,42 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		a.hooks.Run(ctx, hcAfter)
 
 		if err != nil {
+			// Context overflow auto-recovery (Pi-style): compact aggressively and
+			// retry immediately instead of aborting a long task mid-flight.
+			if provider.IsContextOverflowError(err) && overflowCompactions < maxOverflowCompactionRetries {
+				overflowCompactions++
+				keepRecent := defaultKeepRecentTokens / overflowCompactions
+				slog.Warn("LLM context overflow — force-compacting and retrying",
+					"agent", a.name, "attempt", overflowCompactions, "keep_recent_tokens", keepRecent, "error", err)
+				curHist := sess.GetMessages()
+				ovRes, ovErr := CompactMessagesWithContext(ctx, curHist, a.homePath, a.provider, a.model, CompactOptions{
+					ThresholdTokens:  compactThreshold,
+					KeepRecentTokens: keepRecent,
+					Force:            true,
+				})
+				if ovRes != nil && ovRes.Usage != nil {
+					a.meterTokens(ctx, sess.Key(), a.model, *ovRes.Usage, 0)
+				}
+				if ovErr == nil && ovRes != nil && ovRes.Pruned {
+					sess.ReplaceMessages(ovRes.Messages)
+					messages = buildLoopMessages(ovRes.Messages)
+					lastPromptTokens = 0
+					i-- // overflow recovery doesn't consume a tool round
+					continue
+				}
+			}
+			// Premature stream EOF recovery: some OpenAI-compat relays drop a
+			// response that hit max_tokens or an upstream buffering timeout as
+			// an empty 200 SSE stream. Instead of aborting the turn, nudge the
+			// model to work in smaller modular steps and retry.
+			if isPrematureStreamEOF(err) && outputLimitRetries < maxOutputLimitRetries {
+				outputLimitRetries++
+				slog.Warn("LLM stream cut off mid-generation — nudging model to split into smaller steps",
+					"agent", a.name, "retry", outputLimitRetries, "max_tokens", a.effectiveMaxTokens(), "error", err)
+				messages = append(messages, prematureStreamEOFMessage(a.effectiveMaxTokens()))
+				i-- // recovered stream cut doesn't consume a tool round
+				continue
+			}
 			// Cancellation is a control-flow outcome (Stop, shutdown, or a
 			// disconnected caller), not a provider failure. Publishing it as
 			// an error leaves a persisted "context canceled" bubble that can
@@ -2507,21 +3250,78 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			}
 			slog.Error("LLM chat failed after retries", "agent", a.name, "error", err)
 			fallback := buildFallbackReply(err, replyParts, streakState.lastFailedTool, streakState.lastFailureText)
+			a.recordTurnFailure(sess, fallback)
 			emitEvent(ctx, ChatEvent{Type: "error", Data: map[string]any{"message": err.Error()}})
 			emitEvent(ctx, ChatEvent{Type: "done"})
 			return fallback
 		}
-		a.meterTokens(ctx, sess.Key(), resp.Usage, 0)
+		if promptToks := resp.Usage.InputTokens + resp.Usage.CacheReadTokens + resp.Usage.CacheCreationTokens; promptToks > 0 {
+			lastPromptTokens = promptToks
+		}
+		a.meterTokens(ctx, sess.Key(), a.model, resp.Usage, 0)
 		a.maybeRecoverToolCalls(resp)
 
+		// A reply cut off at the output limit (typically one huge tool
+		// call) is dropped and the model asked again to work in smaller
+		// pieces, instead of running half-written arguments or ending
+		// the turn on an empty reply.
+		if cutOffAtOutputLimit(resp) && outputLimitRetries < maxOutputLimitRetries {
+			outputLimitRetries++
+			slog.Warn("model reply cut off at the output limit — retrying",
+				"agent", a.name, "max_tokens", a.effectiveMaxTokens(), "tool_calls", len(resp.ToolCalls), "retry", outputLimitRetries)
+			messages = append(messages, outputLimitMessage(a.effectiveMaxTokens()))
+			i-- // the dropped reply doesn't use up a tool round
+			continue
+		}
+
 		if !resp.HasToolCalls() {
+			// A reply with neither text nor tool calls is usually a
+			// provider hiccup (seen in bursts on DeepSeek): ask again
+			// before failing the turn.
+			if strings.TrimSpace(resp.Content) == "" && !resp.Truncated && emptyRetries < maxEmptyReplyRetries {
+				emptyRetries++
+				slog.Warn("model returned an empty reply — retrying",
+					"agent", a.name, "model", a.model, "thinking_bytes", len(resp.Thinking),
+					"output_tokens", resp.Usage.OutputTokens, "retry", emptyRetries)
+				i-- // the empty reply doesn't use up a tool round
+				continue
+			}
 			if strings.TrimSpace(resp.Content) == "" {
+				slog.Error("model returned an empty reply after retries",
+					"agent", a.name, "model", a.model, "truncated", resp.Truncated,
+					"thinking_bytes", len(resp.Thinking))
 				emptyMsg := "model returned an empty response"
+				if resp.Truncated {
+					emptyMsg = "the model's reply was cut off at its output limit before it produced anything usable"
+				}
+				a.recordTurnFailure(sess, emptyMsg)
 				emitEvent(ctx, ChatEvent{Type: "error", Data: map[string]any{"message": emptyMsg}})
 				emitEvent(ctx, ChatEvent{Type: "done"})
 				return emptyMsg
 			}
 			asst := provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, Metadata: knowledgeMeta, Timestamp: time.Now().UnixMilli(), RawAssistant: resp.RawAssistant}
+
+			// Premature handoff guard: if tools are still enabled and the model
+			// ended with a "working on it / give me a few minutes" progress line
+			// without calling any tool, keep the turn alive and nudge it to run
+			// the next step now instead of abandoning the task.
+			if callTools != nil && i+1 < a.toolIterationLimit() && unfinishedHandoffRetries < maxUnfinishedHandoffRetries && looksLikeUnfinishedHandoff(resp.Content) {
+				unfinishedHandoffRetries++
+				slog.Info("unfinished handoff reply without tool call — nudging model to continue",
+					"agent", a.name, "retry", unfinishedHandoffRetries, "tail", firstNonEmptyLine(lastParagraph(resp.Content)))
+				sess.Append(asst)
+				messages = append(messages, asst)
+				emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content, "metadata": knowledgeMeta}})
+				interim := scrubLeakedToolCallContent(resp.Content)
+				if !a.registry.CallerIsAdmin() {
+					interim = redact.Text(interim)
+				}
+				if !sendInterim(ctx, interim) {
+					replyParts = append(replyParts, resp.Content)
+				}
+				messages = append(messages, unfinishedHandoffNudge())
+				continue
+			}
 
 			// Reconcile the checklist BEFORE the answer is emitted — once
 			// the user has read "all done", a corrected todo panel is just
@@ -2562,10 +3362,18 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 			return joinReplyParts(replyParts)
 		}
 
-		// Emit assistant content before tool calls if present
+		// Emit assistant content before tool calls if present. On IM
+		// channels it goes out now (a plan, a progress line) instead of
+		// waiting in the final reply until the whole turn ends.
 		if resp.Content != "" {
 			emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": resp.Content, "metadata": knowledgeMeta}})
-			replyParts = append(replyParts, resp.Content)
+			interim := scrubLeakedToolCallContent(resp.Content)
+			if !a.registry.CallerIsAdmin() {
+				interim = redact.Text(interim)
+			}
+			if !sendInterim(ctx, interim) {
+				replyParts = append(replyParts, resp.Content)
+			}
 		}
 
 		// Emit tool_call events
@@ -2677,11 +3485,22 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		// as a 4xx/5xx HTTP error or executor error? Tracked here so
 		// the next iteration can decide whether to drop tools.
 		roundAllFailed := len(results) > 0
+		// A tool that put a card in front of the person (connectors) ends
+		// the turn after this round: nothing the model could add now is
+		// true yet. A model once carried on after such a card and claimed
+		// a change that never ran.
+		endTurn := false
 		// Process results
 		for idx, r := range results {
 			totalToolCalls++
 			tc := resp.ToolCalls[idx]
 			resultContent, meta := extractToolMeta(r.result)
+			resultContent = capToolResultForTool(r.toolName, resultContent, a.registry.HostWorkDir(), tc.ID)
+			if !a.registry.CallerIsAdmin() {
+				// A regular chatter's turn: secrets and our egress IP never
+				// reach the model, the session or the chatter's browser.
+				resultContent = redact.Text(resultContent)
+			}
 
 			// Hook: AfterToolCall
 			a.hooks.Run(ctx, &HookContext{
@@ -2718,6 +3537,7 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 					summary = firstNonEmptyLine(resultContent)
 				}
 				a.registry.RecordToolFailure(r.toolName, tc.Function.Arguments, summary)
+				totalFailedCalls++
 				// Same-tool-fail-streak tracking (P0.1): counts
 				// consecutive failures of THIS tool regardless of
 				// arguments, independent of roundAllFailed (which
@@ -2741,6 +3561,10 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				a.sendMediaFiles(msg, mediaPaths)
 			}
 
+			if ends, _ := meta["endsTurn"].(bool); ends {
+				endTurn = true
+				delete(meta, "endsTurn")
+			}
 			toolMsg := provider.Message{
 				Role:       "tool",
 				Content:    resultContent,
@@ -2756,6 +3580,9 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				"name":   r.toolName,
 				"result": resultContent,
 			}
+			if !a.registry.CallerIsAdmin() {
+				evt["result"] = guestToolResultView(r.toolName, resultContent)
+			}
 			if meta != nil {
 				evt["metadata"] = meta
 			}
@@ -2766,11 +3593,6 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 				loopDetected = true
 			}
 		}
-		if loopDetected {
-			warnMsg := repeatedToolCallWarning("Loop detected: you called the same tool with the same arguments and received the same result 3 times. Please try a different approach.")
-			sess.Append(warnMsg)
-			messages = append(messages, warnMsg)
-		}
 		// Update consecutive-failed-rounds tally now that the whole
 		// round's results have been processed. A single non-failure
 		// resets it — the model just got useful info, give it room
@@ -2780,8 +3602,23 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		} else {
 			allFailedRounds = 0
 		}
+		if endTurn {
+			emitEvent(ctx, ChatEvent{Type: "done"})
+			a.runPostTurn(ctx, msg, messages, totalToolCalls, chatterMem)
+			return joinReplyParts(replyParts)
+		}
+		// First repetition only warns (polling a background job looks
+		// exactly like this); a repeat after the warning ends the turn.
 		if loopDetected {
-			break
+			if loopWarned {
+				stop.reason = stopReasonLoop
+				break
+			}
+			loopWarned = true
+			loopDetector.Reset()
+			warnMsg := repeatedToolCallWarning(loopWarningText)
+			sess.Append(warnMsg)
+			messages = append(messages, warnMsg)
 		}
 
 		// Steering: messages that arrived while this tool round ran are
@@ -2792,12 +3629,12 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 		}
 	}
 
-	slog.Warn("max tool iterations reached — forcing final delivery", "agent", a.name, "max", a.maxToolIterations)
+	slog.Warn("tool loop cut off — forcing final delivery", "agent", a.name, "reason", stop.reason, "max", stop.limit)
 	// Forced final delivery: one more LLM call with tools disabled and a
 	// nudge that tells the model to synthesize what it has. Replaces the
 	// old behavior of just returning a canned warning, which left users
 	// with zero deliverable after a full iteration budget got burned.
-	finalMessages := append(messages, capReachedNudge(a.maxToolIterations))
+	finalMessages := append(messages, stop.nudge())
 	if a.piiScrubEnabled {
 		finalMessages = privacy.ScrubMessages(finalMessages)
 	}
@@ -2805,16 +3642,16 @@ func (a *Agent) HandleMessage(ctx context.Context, msg bus.InboundMessage) strin
 	finalResp, finalErr := a.streamChatToResponseQuiet(ctx, finalMessages, nil)
 	if finalErr == nil {
 		finalContent = scrubLeakedToolCallContent(finalResp.Content)
-		a.meterTokens(ctx, sess.Key(), finalResp.Usage, 0)
+		a.meterTokens(ctx, sess.Key(), a.model, finalResp.Usage, 0)
 	}
 	if finalContent == "" {
 		// Synthesis call itself failed or returned empty — fall back to
 		// the canned line so the user still gets *something* with the
 		// badge attached.
-		finalContent = fmt.Sprintf("I've reached the maximum number of tool iterations (%d) and couldn't synthesize a final response. The work above represents what I gathered before hitting the limit.", a.maxToolIterations)
+		finalContent = stop.fallback()
 	}
-	finalContent += iterationCapNotice(msg.Channel, a.maxToolIterations)
-	capMeta := mergeMetadata(iterationCapMetadata(a.maxToolIterations), knowledgeMeta)
+	finalContent += stop.notice(msg.Channel)
+	capMeta := mergeMetadata(stop.metadata(), knowledgeMeta)
 	sess.Append(provider.Message{
 		Role:      "assistant",
 		Content:   finalContent,
@@ -2974,7 +3811,11 @@ func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, message
 	if chatterMem == nil {
 		chatterMem = a.memory
 	}
-	a.turnCount++
+	if a.turnCounter != nil {
+		a.turnCount = int(a.turnCounter.Add(1))
+	} else {
+		a.turnCount++
+	}
 
 	// Index user/assistant messages in FTS. Skip runtime-injected
 	// messages (e.g. goal_context continuations) — they're synthetic
@@ -3066,25 +3907,29 @@ func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, message
 		"will_fire", willFire)
 	if willFire {
 		model := a.memoryCfg.AutoPersist.Model
-		if model == "" {
+		if model == "" || agentUsesBYOK(a.model, a.providers) {
 			model = a.model
 		}
 		slog.Info("auto-persist firing", "agent", a.name, "chatter", chatterUID, "model", model, "chatter_turns", chatterTurns, "messages", len(messages))
+		sessionKey := meterSessionFrom(ctx)
 		go func() {
 			// Deadline and cancel live INSIDE the goroutine: a
 			// WithTimeout around postCtx whose cancel ran in
 			// runPostTurn would kill this call the moment
 			// runPostTurn returns.
-			asyncCtx, cancel := context.WithTimeout(postCtx, postTurnAsyncTimeout)
+			asyncCtx, cancel := context.WithTimeout(detachCollector(postCtx), postTurnAsyncTimeout)
 			defer cancel()
-			AutoPersistMemory(asyncCtx, chatterMem, a.provider, model, messages)
+			AutoPersistMemory(asyncCtx, chatterMem, a.provider, model, messages,
+				func(bctx context.Context, u provider.Usage, durationMs int64) {
+					a.meterTokens(bctx, sessionKey, model, u, durationMs)
+				})
 		}()
 	}
 
 	// Skills learner
 	if a.skillsLearner != nil {
 		go func() {
-			asyncCtx, cancel := context.WithTimeout(postCtx, postTurnAsyncTimeout)
+			asyncCtx, cancel := context.WithTimeout(detachCollector(postCtx), postTurnAsyncTimeout)
 			defer cancel()
 			if err := a.skillsLearner.MaybeExtract(asyncCtx, messages, toolCallCount); err != nil {
 				slog.Debug("skills learner error", "error", err)
@@ -3120,445 +3965,97 @@ func (a *Agent) runPostTurn(ctx context.Context, msg bus.InboundMessage, message
 // HandleMessageStream processes a message through the ReAct loop and returns
 // a StreamReader for the final response. Tool call iterations use non-streaming Chat;
 // the final text response uses ChatStream for true SSE streaming.
+// HandleMessageStream processes a message through the single unified streaming
+// ReAct loop (HandleMessage) and adapts its ChatEvent stream into a
+// provider.StreamReader (used by ACP and streaming SDK callers).
+//
+// Unifying on HandleMessage eliminates dual-loop drift and the legacy
+// double-LLM-call on the final response, while giving streaming callers the
+// exact same turn locking, steering, in-loop compaction, overflow recovery,
+// connectors, and retry semantics.
 func (a *Agent) HandleMessageStream(ctx context.Context, msg bus.InboundMessage) *provider.StreamReader {
-	// Reuse setup logic from HandleMessage. Empty reply is "handled
-	// but silent" — see the HandleMessage twin. Still emit a Done
-	// chunk so callers waiting on the stream don't hang.
-	if result := a.handleSlashCommand(ctx, msg); result.handled {
-		ch := make(chan provider.StreamChunk, 2)
-		go func() {
-			ch <- provider.StreamChunk{Content: result.reply, Done: true}
-			close(ch)
-		}()
-		return provider.NewStreamReader(ch)
-	}
+	events := make(chan ChatEvent, 64)
+	outCh := make(chan provider.StreamChunk, 64)
+	reader := provider.NewStreamReader(outCh)
 
-	// Quota gate — mirrors the check in HandleMessage.
-	if rejection := a.checkQuota(ctx); rejection != "" {
-		return a.stringStream(rejection)
-	}
+	go func() {
+		defer close(events)
+		a.HandleMessage(ContextWithChatEvents(ctx, events), msg)
+	}()
 
-	chatterUID := a.chatterUserID(msg)
-	ctx = sandbox.WithUserID(ctx, chatterUID)
-	// Tag ctx so DBStore session writes stamp chatter_user_id — see
-	// the HandleMessage path for the rationale.
-	ctx = store.WithChatterUserID(ctx, chatterUID)
-	ctx = store.WithChannel(ctx, msg.Channel)
-	slog.Info("turn: refreshing skills",
-		"agent", a.name, "channel", msg.Channel, "chat_id", msg.ChatID, "user", chatterUID)
-	a.refreshSkillsFromStore(chatterUID)
-	sess := a.sessions.Get(sessionTriple(msg, msg.ProjectID))
-	// Bind chatter onto sess so its ctx() embeds WithChatterUserID
-	// for DBStore session writes — Session.ctx() rebuilds ctx from its
-	// own fields, so the chatter has to live on sess itself.
-	sess.SetChatter(chatterUID)
-	{
-		prov, mdl := provider.SplitProviderModel(a.model)
-		sess.SetProviderModel(prov, mdl)
-	}
-	a.bindSession(ctx, msg.Channel, msg.AccountID, msg.ChatID, msg.ProjectID)
-	a.registry.SetCallerIsAdmin(a.isTrustedTurn(msg))
-	a.registry.SetGoalSessionKey(sess.SessionKey())
-	// Per-user file writes (USER.md / MEMORY.md) need to land in the
-	// per-turn chatter's row, not the UserSpace owner — see
-	// Registry.systemFileUserID for the routing rule.
-	a.registry.SetChatterUserID(chatterUID)
-
-	// Same orphan-tool_use safety net as HandleMessage. The streaming path
-	// previously lacked this, so loop detection (which appends an assistant
-	// tool_use + a system warn and breaks without ever running tools) and
-	// any other premature exit between sess.Append(assistantMsg) and tool
-	// result append left orphaned tool_use ids in the session. The next
-	// turn's API request — especially against Anthropic-compat endpoints
-	// like DeepSeek's /anthropic — then 400s with "tool_use ids were found
-	// without tool_result blocks immediately after".
-	defer padOrphanToolResults(sess)
-
-	a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: BeforeSystemPrompt, UserID: a.ownerUserID})
-	chatterMem := a.memory.WithUserID(chatterUID)
-	systemPrompt := a.ctxBuilder.BuildSystemPromptAs(chatterUID, chatterMem)
-	knowledgeMeta := knowledgeMetadata(extractKnowledgeCitationSources(systemPrompt))
-	a.logSystemPromptFingerprint(msg.Channel, msg.ChatID, chatterUID, systemPrompt)
-	a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: AfterSystemPrompt, UserID: a.ownerUserID})
-
-	// Store raw user message — buildUserMessage handles multi-image
-	// flatten + senderMetadata. Group msgs keep their `[SenderName]:`
-	// prefix (applied in buildUserMessage); DMs stay bare.
-	userMsg := buildUserMessage(msg)
-	sess.Append(userMsg)
-
-	sessionMsgs := sess.GetMessages()
-	compactResult, err := CompactMessages(ctx, sessionMsgs, a.homePath, a.provider, a.model)
-	if err != nil {
-		slog.Warn("compaction error", "agent", a.name, "error", err)
-	}
-	if compactResult != nil && compactResult.Pruned {
-		sess.ReplaceMessages(compactResult.Messages)
-		sessionMsgs = compactResult.Messages
-	}
-
-	messages := make([]provider.Message, 0, len(sessionMsgs)+4)
-	messages = append(messages, provider.Message{Role: "system", Content: systemPrompt})
-	if hints := renderChannelHints(msg, a.splitReplies); hints != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: hints})
-	}
-	if senderMsg := renderSender(msg); senderMsg != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: senderMsg})
-	}
-	if paramsMsg := renderClientParams(msg.Params); paramsMsg != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: paramsMsg})
-	}
-	if reminder := renderChatbotPersistenceReminder(a.promptMode, a.displayName, chatterMem.LoadUserFile(), chatterMem.LoadMemory()); reminder != "" {
-		messages = append(messages, provider.Message{Role: "system", Content: reminder})
-	}
-	messages = append(messages, withConversationGapContext(sessionMsgs)...)
-
-	toolDefs := a.registry.DefinitionsForMode(builtinAllowForMode(a.promptMode))
-
-	var loopDetector toolLoopDetector
-	totalToolCalls := 0
-	// sameToolFailStreak / lastFailedToolName / lastToolFailureSummary
-	// and turnStart / softDeadlineFired mirror the same additions in
-	// HandleMessage — see fastclaw-timeout-error-root-cause-analysis.md
-	// P0.1 / P1. HandleMessageStream previously had no failure
-	// classification at all in its tool-result loop; isFailedToolResult
-	// (already used by HandleMessage) is reused here for parity.
-	streakState := sameToolFailStreakState{}
-	turnStart := time.Now()
-	softDeadlineFired := false
-	iterBudgetWarned := false
-	todoReconciled := false
-	// Same turn-scoped checklist snapshot as HandleMessage — see the
-	// comment there for why the reconcile gate only fires on turns that
-	// changed todo.md themselves.
-	todoAtTurnStart := todoKey(a.pendingTodoItems(ctx))
-
-	// ReAct loop - use Chat for tool iterations
-	for i := 0; i < a.maxToolIterations; i++ {
-		messages, softDeadlineFired = maybeInjectSoftDeadlineWarning(ctx, turnStart, messages, softDeadlineFired)
-		messages, iterBudgetWarned = maybeInjectIterationBudgetWarning(ctx, i, a.maxToolIterations, messages, iterBudgetWarned)
-
-		hcBefore := &HookContext{AgentName: a.name, Point: BeforeModelCall, Messages: messages, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID}
-		a.hooks.Run(ctx, hcBefore)
-		// Read back messages that may have been modified by sync hooks (e.g., mem0)
-		messages = hcBefore.Messages
-
-		// callTools mirrors HandleMessage's disable-tools-after-
-		// repeated-failure gate (P0.1). sameToolFailStreakLimit is
-		// checked first (tighter threshold, more specific signal).
-		callTools := toolDefs
-		if streakState.streak >= sameToolFailStreakLimit {
-			slog.Warn("same tool failed repeatedly — forcing convergence",
-				"agent", a.name, "tool", streakState.lastFailedTool, "streak", streakState.streak)
-			callTools = nil
-			messages = append(messages, provider.Message{
-				Role: "system",
-				Content: fmt.Sprintf(
-					"The tool %q has failed %d times in a row (even with different arguments). Stop retrying it. Either explain to the user what's blocking it, or answer with what you already know.",
-					streakState.lastFailedTool, streakState.streak,
-				),
-			})
+	go func() {
+		defer close(outCh)
+		send := func(chunk provider.StreamChunk) bool {
+			select {
+			case outCh <- chunk:
+				return true
+			case <-ctx.Done():
+				return false
+			}
 		}
 
-		dumpLLMRequest(a.name, a.model, messages, callTools)
-		resp, err := llmRetry(ctx, a.name, func(ctx context.Context) (*provider.Response, error) {
-			return a.provider.Chat(ctx, messages, callTools, a.model, a.maxTokens, a.temperature)
-		})
-
-		hcAfter := &HookContext{AgentName: a.name, Point: AfterModelCall, Messages: messages, Response: resp, Error: err, StartTime: hcBefore.StartTime, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, GoalSessionKey: a.registry.GoalSessionKey()}
-		a.hooks.Run(ctx, hcAfter)
-
-		if err != nil {
-			slog.Error("LLM chat failed after retries", "agent", a.name, "error", err)
-			return a.stringStream(buildFallbackReply(err, nil, streakState.lastFailedTool, streakState.lastFailureText))
-		}
-		a.meterTokens(ctx, sess.Key(), resp.Usage, 0)
-		a.maybeRecoverToolCalls(resp)
-
-		if !resp.HasToolCalls() {
-			// Reconcile the checklist before re-issuing as a stream. This
-			// path decides tool-calls-or-not with a non-streaming call
-			// first, which is the last moment nothing has been sent to the
-			// user yet — and this is the path the web UI uses, where the
-			// todo panel the answer would contradict is actually rendered.
-			// Turn-scoped like HandleMessage: only a checklist this turn
-			// changed gets reconciled.
-			if !todoReconciled {
-				todoReconciled = true
-				if pending := a.pendingTodoItems(ctx); len(pending) > 0 && todoKey(pending) != todoAtTurnStart {
-					messages = append(messages,
-						provider.Message{Role: "assistant", Content: resp.Content, Thinking: resp.Thinking, RawAssistant: resp.RawAssistant},
-						todoReconcileNudge(pending))
+		var (
+			roundStreamed bool
+			emittedAny    bool
+			sawToolSince  bool
+			doneSent      bool
+		)
+		for evt := range events {
+			switch evt.Type {
+			case "content_delta":
+				delta, _ := evt.Data["delta"].(string)
+				if delta == "" {
 					continue
 				}
-			}
-
-			// Final response - use streaming
-			sr, err := a.provider.ChatStream(ctx, messages, toolDefs, a.model, a.maxTokens, a.temperature)
-			if err != nil {
-				slog.Error("LLM stream failed, falling back", "agent", a.name, "error", err)
-				fallbackMsg := provider.Message{Role: "assistant", Content: resp.Content, Metadata: knowledgeMeta}
-				sess.Append(fallbackMsg)
-				a.runPostTurn(ctx, msg, append(messages, fallbackMsg), totalToolCalls, chatterMem)
-				return a.stringStream(resp.Content)
-			}
-
-			// Collect content in background for session storage.
-			// Capture inbound msg + per-turn state out here — the goroutine
-			// below shadows `msg` with the local assistant Message, and
-			// runPostTurn needs the inbound (channel / chat_id / source).
-			inboundMsg := msg
-			messagesAtTurnStart := messages
-			capturedToolCalls := totalToolCalls
-			capturedChatterMem := chatterMem
-			outCh := make(chan provider.StreamChunk, 64)
-			outReader := provider.NewStreamReader(outCh)
-			go func() {
-				defer close(outCh)
-				var full strings.Builder
-				var thinking, thinkingSig string
-				var rawAssistant json.RawMessage
-				var streamUsage provider.Usage
-				for {
-					chunk, ok := sr.Next()
-					if !ok {
-						break
-					}
-					if chunk.Content != "" {
-						full.WriteString(chunk.Content)
-					}
-					if chunk.Thinking != "" {
-						thinking = chunk.Thinking
-					}
-					if chunk.ThinkingSignature != "" {
-						thinkingSig = chunk.ThinkingSignature
-					}
-					if len(chunk.RawAssistant) > 0 {
-						rawAssistant = chunk.RawAssistant
-					}
-					if chunk.Usage.InputTokens > 0 || chunk.Usage.OutputTokens > 0 ||
-						chunk.Usage.CacheReadTokens > 0 || chunk.Usage.CacheCreationTokens > 0 {
-						streamUsage = chunk.Usage
-					}
-					select {
-					case outCh <- chunk:
-					case <-ctx.Done():
+				if emittedAny && sawToolSince && !roundStreamed {
+					if !send(provider.StreamChunk{Content: "\n\n"}) {
 						return
 					}
 				}
-				a.meterTokens(ctx, sess.Key(), streamUsage, 0)
-				msg := provider.Message{Role: "assistant", Content: full.String(), Thinking: thinking, Metadata: knowledgeMeta}
-				switch {
-				case len(rawAssistant) > 0:
-					// Provider already serialized the assistant message
-					// in its wire format (e.g. OpenAI/DeepSeek with
-					// reasoning_content). Persist verbatim so the next
-					// turn replays it byte-identically — required for
-					// DeepSeek thinking mode.
-					msg.RawAssistant = rawAssistant
-				case thinking != "":
-					// Anthropic extended thinking: pack {thinking, signature}
-					// as a content-block so the next turn can echo it back.
-					if raw, err := json.Marshal(map[string]string{
-						"type":      "thinking",
-						"thinking":  thinking,
-						"signature": thinkingSig,
-					}); err == nil {
-						msg.RawAssistant = raw
+				roundStreamed = true
+				emittedAny = true
+				sawToolSince = false
+				if !send(provider.StreamChunk{Content: delta}) {
+					return
+				}
+			case "content":
+				if !roundStreamed {
+					content, _ := evt.Data["content"].(string)
+					if content != "" {
+						if emittedAny && sawToolSince {
+							if !send(provider.StreamChunk{Content: "\n\n"}) {
+								return
+							}
+						}
+						emittedAny = true
+						sawToolSince = false
+						if !send(provider.StreamChunk{Content: content}) {
+							return
+						}
 					}
 				}
-				sess.Append(msg)
-				// Fire PostTurn now that the assistant message is
-				// persisted. Auto-persist (memory.go) lives behind
-				// runPostTurn; without this call the streaming path
-				// silently skipped it — see the FIXME at runPostTurn.
-				a.runPostTurn(ctx, inboundMsg, append(messagesAtTurnStart, msg), capturedToolCalls, capturedChatterMem)
-			}()
-			return outReader
-		}
-
-		// Tool calls - process concurrently via SDK engine
-		assistantMsg := provider.Message{
-			Role:         "assistant",
-			Content:      resp.Content,
-			ToolCalls:    resp.ToolCalls,
-			Thinking:     resp.Thinking,
-			Metadata:     knowledgeMeta,
-			Timestamp:    time.Now().UnixMilli(),
-			RawAssistant: resp.RawAssistant,
-		}
-		sess.Append(assistantMsg)
-		messages = append(messages, assistantMsg)
-
-		// Fire BeforeToolCall hooks
-		for _, tc := range resp.ToolCalls {
-			a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: BeforeToolCall, ToolName: tc.Function.Name, ToolArgs: tc.Function.Arguments, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID})
-		}
-
-		// Execute tools concurrently via SDK engine
-		results := a.runToolsWithProgress(ctx, resp.ToolCalls, a.workspacePath)
-		totalToolCalls += len(results)
-		loopDetected := false
-
-		for idx, r := range results {
-			tc := resp.ToolCalls[idx]
-			resultContent, meta := extractToolMeta(r.result)
-			a.hooks.Run(ctx, &HookContext{AgentName: a.name, Point: AfterToolCall, ToolName: r.toolName, ToolResult: resultContent, Error: r.err, Channel: msg.Channel, AccountID: msg.AccountID, ChatID: msg.ChatID, UserID: a.ownerUserID, GoalSessionKey: a.registry.GoalSessionKey(), IsPlanMode: isPlanMode(msg.Params), Source: msg.Source})
-
-			if r.err != nil {
-				slog.Warn("tool execution error", "agent", a.name, "name", r.toolName, "error", r.err)
-			}
-
-			// Same-tool-fail-streak tracking (P0.1) — this function had
-			// no failure classification at all before; isFailedToolResult
-			// is the same helper HandleMessage already uses. See
-			// updateSameToolFailStreak for the tested counting rules.
-			if isFailedToolResult(r.err, resultContent) {
-				summary := ""
-				if r.err != nil {
-					summary = r.err.Error()
+				roundStreamed = false
+			case "tool_call":
+				roundStreamed = false
+				sawToolSince = true
+			case "error":
+				msgText, _ := evt.Data["message"].(string)
+				if msgText != "" {
+					reader.SetErr(errors.New(msgText))
 				}
-				if summary == "" || summary == "<nil>" {
-					summary = firstNonEmptyLine(resultContent)
+			case "done", "turn_pending":
+				if !doneSent {
+					doneSent = true
+					_ = send(provider.StreamChunk{Done: true})
 				}
-				streakState = updateSameToolFailStreak(streakState, r.toolName, true, summary)
-			} else {
-				streakState = updateSameToolFailStreak(streakState, r.toolName, false, "")
-			}
-
-			if mediaPaths := extractMediaPaths(resultContent); len(mediaPaths) > 0 {
-				a.sendMediaFiles(msg, mediaPaths)
-			}
-
-			toolMsg := provider.Message{Role: "tool", Content: resultContent, ToolCallID: tc.ID, Name: r.toolName, Metadata: meta}
-			sess.Append(toolMsg)
-			messages = append(messages, toolMsg)
-
-			if loopDetector.Observe(tc, resultContent) && !loopDetected {
-				slog.Warn("tool loop detected", "agent", a.name, "tool", tc.Function.Name)
-				loopDetected = true
 			}
 		}
-		if loopDetected {
-			warnMsg := repeatedToolCallWarning("Loop detected: you called the same tool with the same arguments and received the same result 3 times. Please try a different approach.")
-			sess.Append(warnMsg)
-			messages = append(messages, warnMsg)
+		if !doneSent {
+			_ = send(provider.StreamChunk{Done: true})
 		}
-		if loopDetected {
-			break
-		}
-	}
-
-	slog.Warn("max tool iterations reached — streaming forced final delivery", "agent", a.name, "max", a.maxToolIterations)
-	return a.streamFinalDeliveryAfterCap(ctx, msg, messages, sess, totalToolCalls, chatterMem)
-}
-
-// streamFinalDeliveryAfterCap runs one extra ChatStream with tools
-// disabled and a synthesis nudge, then persists the assistant message
-// with iteration-cap metadata so the chat UI can badge the bubble.
-// Returned StreamReader matches the contract of the normal "final
-// response" branch above so callers don't need a special case.
-func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.InboundMessage, messages []provider.Message, sess *session.Session, toolCallCount int, chatterMem *Memory) *provider.StreamReader {
-	capMeta := mergeMetadata(iterationCapMetadata(a.maxToolIterations), knowledgeMetadata(extractKnowledgeCitationSources(firstSystemContent(messages))))
-	finalMessages := append(messages, capReachedNudge(a.maxToolIterations))
-	sr, err := a.provider.ChatStream(ctx, finalMessages, nil, a.model, a.maxTokens, a.temperature)
-	if err != nil {
-		// Streaming endpoint failed — persist+emit a fallback line
-		// with the badge so the user still gets the signal.
-		fallback := fmt.Sprintf("I've reached the maximum number of tool iterations (%d) and couldn't synthesize a final response. The work above represents what I gathered before hitting the limit.", a.maxToolIterations) +
-			iterationCapNotice(inboundMsg.Channel, a.maxToolIterations)
-		fallbackMsg := provider.Message{Role: "assistant", Content: fallback, Metadata: capMeta, Timestamp: time.Now().UnixMilli()}
-		sess.Append(fallbackMsg)
-		emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{"content": fallback, "metadata": capMeta}})
-		a.runPostTurn(ctx, inboundMsg, append(messages, fallbackMsg), toolCallCount, chatterMem)
-		return a.stringStream(fallback)
-	}
-
-	outCh := make(chan provider.StreamChunk, 64)
-	outReader := provider.NewStreamReader(outCh)
-	go func() {
-		defer close(outCh)
-		var full strings.Builder
-		var thinking, thinkingSig string
-		var rawAssistant json.RawMessage
-		var streamUsage provider.Usage
-		for {
-			chunk, ok := sr.Next()
-			if !ok {
-				break
-			}
-			if chunk.Content != "" {
-				full.WriteString(chunk.Content)
-			}
-			if chunk.Thinking != "" {
-				thinking = chunk.Thinking
-			}
-			if chunk.ThinkingSignature != "" {
-				thinkingSig = chunk.ThinkingSignature
-			}
-			if len(chunk.RawAssistant) > 0 {
-				rawAssistant = chunk.RawAssistant
-			}
-			if chunk.Usage.InputTokens > 0 || chunk.Usage.OutputTokens > 0 ||
-				chunk.Usage.CacheReadTokens > 0 || chunk.Usage.CacheCreationTokens > 0 {
-				streamUsage = chunk.Usage
-			}
-			select {
-			case outCh <- chunk:
-			case <-ctx.Done():
-				return
-			}
-		}
-		a.meterTokens(ctx, sess.Key(), streamUsage, 0)
-		content := full.String()
-		if content == "" {
-			content = fmt.Sprintf("I've reached the maximum number of tool iterations (%d) and couldn't synthesize a final response. The work above represents what I gathered before hitting the limit.", a.maxToolIterations)
-		}
-		// Emit the truncation notice as a trailing chunk too, not just in
-		// the persisted message: a streaming consumer renders what it
-		// received, so a notice added only to the stored copy would never
-		// reach the person actually reading the reply.
-		if notice := iterationCapNotice(inboundMsg.Channel, a.maxToolIterations); notice != "" {
-			content += notice
-			select {
-			case outCh <- provider.StreamChunk{Content: notice}:
-			case <-ctx.Done():
-				return
-			}
-		}
-		finalMsg := provider.Message{
-			Role:      "assistant",
-			Content:   content,
-			Thinking:  thinking,
-			Metadata:  capMeta,
-			Timestamp: time.Now().UnixMilli(),
-		}
-		switch {
-		case len(rawAssistant) > 0:
-			finalMsg.RawAssistant = rawAssistant
-		case thinking != "":
-			if raw, err := json.Marshal(map[string]string{
-				"type":      "thinking",
-				"thinking":  thinking,
-				"signature": thinkingSig,
-			}); err == nil {
-				finalMsg.RawAssistant = raw
-			}
-		}
-		sess.Append(finalMsg)
-		// Out-of-band content event so SSE subscribers + chat_events
-		// archive carry the cap-reached flag — chunks themselves don't
-		// have a metadata field, so we publish it once here.
-		emitEvent(ctx, ChatEvent{Type: "content", Data: map[string]any{
-			"content":  "",
-			"metadata": capMeta,
-		}})
-		// Fire PostTurn so AutoPersist (and any future PostTurn hook)
-		// runs on the streaming path too — see the no-tool-calls
-		// branch in HandleMessageStream for the rationale.
-		a.runPostTurn(ctx, inboundMsg, append(messages, finalMsg), toolCallCount, chatterMem)
 	}()
-	return outReader
+
+	return reader
 }
 
 // extractToolMeta strips a FC_META prefix (if present) from a tool result and
@@ -3568,6 +4065,13 @@ func (a *Agent) streamFinalDeliveryAfterCap(ctx context.Context, inboundMsg bus.
 func extractToolMeta(result string) (string, map[string]any) {
 	if strings.HasPrefix(result, tools.MetaSandboxPrefix) {
 		return strings.TrimPrefix(result, tools.MetaSandboxPrefix), map[string]any{"sandbox": true}
+	}
+	if rest, ok := strings.CutPrefix(result, tools.MetaJSONPrefix); ok {
+		line, text, _ := strings.Cut(rest, "\n")
+		var meta map[string]any
+		if json.Unmarshal([]byte(line), &meta) == nil {
+			return text, meta
+		}
 	}
 	return result, nil
 }
@@ -3595,6 +4099,86 @@ func capReachedNudge(maxIterations int) provider.Message {
 		),
 	}
 }
+
+// Why a turn's tool loop ended without the model finishing on its own.
+const (
+	stopReasonCap  = "cap"  // used the whole tool-round budget
+	stopReasonLoop = "loop" // kept repeating an identical call after a warning
+)
+
+// maxFailedToolCallsPerTurn caps error retries across the whole turn.
+// The consecutive-failure guards (sameToolFailStreakLimit,
+// failedRoundsLimit) miss a model that alternates a failing call with
+// unrelated successful ones; once this many calls have failed in total,
+// tools are dropped and the model must answer with what it has.
+// Successful calls never count against any budget except the backstop
+// ceiling.
+const maxFailedToolCallsPerTurn = 25
+
+// turnStop records why a turn's tool loop was cut off, so the forced
+// final delivery tells the user (and the model) what actually happened
+// instead of always blaming the iteration budget.
+type turnStop struct {
+	reason string
+	limit  int
+	zh     bool // the person wrote in Chinese: say it in Chinese
+}
+
+func (t turnStop) nudge() provider.Message {
+	if t.reason == stopReasonLoop {
+		return provider.Message{
+			Role: "system",
+			Content: "You kept repeating the same tool call with the same arguments and got the same result, even after being warned, so the turn was stopped. " +
+				"Tools are now disabled for this final response — do not attempt to call any. " +
+				"Tell the user plainly where things stand: what you did, what you were waiting on or retrying, and that it had not changed. " +
+				"Report ONLY what tool results actually showed; do not claim a step finished unless a result confirms it. " +
+				"If something is still running in the background, say so and tell the user they can ask you to check again.",
+		}
+	}
+	return capReachedNudge(t.limit)
+}
+
+func (t turnStop) notice(channel string) string {
+	if channel == "web" {
+		return ""
+	}
+	if t.reason == stopReasonLoop {
+		if t.zh {
+			return "\n\n---\n⚠️ 同一步一直得到同样的结果，这一轮先停在这里，上面的内容可能不完整。回复「继续」我接着做。"
+		}
+		return "\n\n---\n⚠️ This turn was stopped because the same step kept returning the same result — the answer above may be incomplete. Reply to continue."
+	}
+	if t.zh {
+		return "\n\n---\n⚠️ 这件事步骤比较多，这一轮先做到这里，上面是目前的进度，标成完成的步骤也不一定都核实过。回复「继续」我接着做。"
+	}
+	return iterationCapNotice(channel, t.limit)
+}
+
+func (t turnStop) metadata() map[string]any {
+	m := iterationCapMetadata(t.limit)
+	m["iterationStopReason"] = t.reason
+	return m
+}
+
+func (t turnStop) fallback() string {
+	if t.zh {
+		if t.reason == stopReasonLoop {
+			return "同一步一直得到同样的结果，我先停下来了，暂时没能整理出完整的答复。"
+		}
+		return "这件事步骤比较多，这一轮的步数用完了，我还没来得及整理出完整的结果。"
+	}
+	if t.reason == stopReasonLoop {
+		return "I stopped because the same step kept returning the same result and couldn't synthesize a final response. The work above is what I gathered so far."
+	}
+	return fmt.Sprintf("I've reached the maximum number of tool iterations (%d) and couldn't synthesize a final response. The work above represents what I gathered before hitting the limit.", t.limit)
+}
+
+// loopWarningText is injected the first time identical-call repetition is
+// detected. The detector is then reset; repeating three more times ends
+// the turn (stopReasonLoop).
+const loopWarningText = "Loop detected: you called the same tool with the same arguments and received the same result 3 times. " +
+	"If you are waiting on something that runs in the background, wait before checking again (e.g. a sleep in the same command) " +
+	"instead of re-polling immediately; otherwise try a different approach. Repeating the identical call again will end this turn."
 
 // iterationCapNotice is the in-band truncation marker for channels that
 // cannot render the iterationCapReached badge.
@@ -3713,8 +4297,7 @@ func (a *Agent) RegisteredTools() []tools.ToolInfo {
 // (cron-triggered greetings, multi-recipient broadcasts) should fall
 // back to `agent` mode or write a plugin.
 //
-// Still absent: scheduling (create_cron_job), delegation (delegate_task),
-// start_app_preview — agent-loop machinery that doesn't belong in a
+// Still absent: delegation (delegate_task), start_app_preview — agent-loop machinery that doesn't belong in a
 // chat persona. Add new built-ins here only when they're universally
 // useful for chatbot products; everything else belongs in a plugin.
 var chatbotBuiltinAllowlist = []string{
@@ -3738,12 +4321,44 @@ var chatbotBuiltinAllowlist = []string{
 	// extension mechanism — without exec the chatbot can't run them.
 	"exec",
 	"load_skill",
+	// message_agent: "ask 小微 to …" from a chat persona. It reaches only
+	// agents the space may reach (the owner's own; for a product's end
+	// user, the agents the product marked for them), so a chatbot with
+	// nothing reachable just gets an error listing none.
+	"message_agent",
+	// Reminders and recurring messages ("2 分钟后提醒我", "每天 8 点…") are
+	// everyday chat. A fired job comes back as a turn in the same chat:
+	// FastClaw's own channels deliver it, and an API product with a
+	// scheduler (docs/scheduler.md) gets it from trig. Where neither can
+	// deliver, create_cron_job says so instead of saving a dead job.
+	"create_cron_job",
+	"list_cron_jobs",
+	"delete_cron_job",
 }
 
 // builtinAllowForMode returns the built-in tool name allowlist for the
 // given prompt mode. Plugin / MCP tools are always included regardless
 // — see Registry.DefinitionsForMode. nil means "all built-ins";
 // []string{} means "no built-ins"; a non-empty slice means "only these".
+// withoutGroupSideChannels drops the sending tools from a group-chat
+// turn. There, public text and [[private:…]] blocks are the only delivery
+// channels; `message` and `message_agent` would side-step the group's
+// privacy and scheduling (and `message` reported success for a made-up
+// "group" target).
+func withoutGroupSideChannels(defs []provider.Tool, msg bus.InboundMessage) []provider.Tool {
+	if _, group := msg.Params["__fastclawGroupChat"]; !group {
+		return defs
+	}
+	kept := defs[:0:0]
+	for _, def := range defs {
+		if def.Function.Name == "message" || def.Function.Name == "message_agent" {
+			continue
+		}
+		kept = append(kept, def)
+	}
+	return kept
+}
+
 func builtinAllowForMode(mode string) []string {
 	switch mode {
 	case config.PromptModeChatbot:
@@ -3838,6 +4453,7 @@ func formatConversationGap(gap time.Duration) string {
 // UpdateConfig updates the agent's runtime config (model, temperature, etc.)
 func (a *Agent) UpdateConfig(rc config.ResolvedAgent) {
 	a.model = rc.Model
+	a.providers = rc.Providers
 	a.maxTokens = rc.MaxTokens
 	a.temperature = rc.Temperature
 	a.maxToolIterations = rc.MaxToolIterations
@@ -3869,12 +4485,16 @@ func (a *Agent) UpdateConfig(rc config.ResolvedAgent) {
 	// hook is needed for the tool surface.
 	a.promptMode = rc.PromptMode
 	a.ctxBuilder.SetPromptMode(rc.PromptMode)
-	// Per-agent WeChat split-replies. Nil override = keep whatever the
-	// system layer initialized at boot (don't reset to false). Non-nil
-	// = authoritative for this agent.
-	if rc.SplitReplies != nil {
-		a.splitReplies = *rc.SplitReplies
-	}
+	// Per-agent split-replies. Nil override (never set, or reset from
+	// the dashboard) falls back to the default.
+	a.splitReplies = splitRepliesEnabled(rc.SplitReplies)
+}
+
+// splitRepliesEnabled resolves the per-agent multi-bubble override.
+// Chat replies default to short messenger-style bubbles; an agent only
+// sends single long messages when it explicitly opts out.
+func splitRepliesEnabled(override *bool) bool {
+	return override == nil || *override
 }
 
 // chatterUserID picks the per-message chatter identity, falling back
@@ -3923,7 +4543,9 @@ func (a *Agent) refreshSkillsFromStore(userID string) {
 	}
 	loader := NewSkillsLoaderWithGlobal(a.homeDir, a.homePath, "", a.skillsCfg, a.globalSkillsCfg).
 		WithObjectStore(a.workspaceStore, a.agentID).
-		WithUserID(userID)
+		WithUserID(userID).
+		WithOwnerID(a.agentOwnerID).
+		WithSandbox(buildinfo.IsSandboxEnforced())
 	skills := loader.LoadSkills()
 	summary := loader.BuildSkillsSummary(skills)
 	a.ctxBuilder.SetSkillsSummary(summary)
@@ -3955,16 +4577,28 @@ func (a *Agent) ReloadWorkspaceFiles() {
 	// from object storage so skills uploaded on another replica (or
 	// post-boot on this one) become visible.
 	loader := NewSkillsLoaderWithGlobal(a.homeDir, a.homePath, "", a.skillsCfg, a.globalSkillsCfg).
-		WithUserID(a.ownerUserID)
+		WithUserID(a.ownerUserID).
+		WithOwnerID(a.agentOwnerID).
+		WithSandbox(buildinfo.IsSandboxEnforced())
 	if a.workspaceStore != nil {
 		loader.WithObjectStore(a.workspaceStore, a.agentID)
 	}
 	skills := loader.LoadSkills()
 	skillsSummary := loader.BuildSkillsSummary(skills)
 	tools.RegisterLoadSkill(a.registry, loader.AllSkillDirs())
+	prev := a.ctxBuilder
 	a.ctxBuilder = NewContextBuilder(a.homePath, a.memory, skillsSummary)
 	a.ctxBuilder.SetWorkspace(a.workspacePath)
 	a.ctxBuilder.SetPromptMode(a.promptMode)
+	// Carry the thinking level and sandbox mode over: they come from the
+	// agent's config, not its files, and a reload (e.g. after importing
+	// an agent archive) must not make the prompt describe host paths.
+	if prev != nil {
+		a.ctxBuilder.thinking = prev.thinking
+		a.ctxBuilder.sandboxEnabled = prev.sandboxEnabled
+		a.ctxBuilder.sandboxOptional = prev.sandboxOptional
+		a.ctxBuilder.sandboxBackend = prev.sandboxBackend
+	}
 	a.ctxBuilder.SetDisplayName(a.displayName)
 	// Preserve Store-backed identity reads across reload; without this,
 	// Postgres-mode pods silently fall back to pod-local filesystem.

@@ -51,7 +51,7 @@ func TestCompactionDropsGoalContextFromSummary(t *testing.T) {
 	}
 
 	f := &fakeSummarizer{}
-	out, err := compressOlderMessages(context.Background(), msgs, f, "fake-model")
+	out, _, err := compressOlderMessages(msgs, f, "fake-model")
 	if err != nil {
 		t.Fatalf("compress: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestCompactionPreservesContentWhenShortCircuits(t *testing.T) {
 		{Role: "user", Content: "hi"},
 		{Role: "assistant", Content: "hello"},
 	}
-	out, err := compressOlderMessages(context.Background(), in, nil, "")
+	out, _, err := compressOlderMessages(in, nil, "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -143,7 +143,7 @@ func historyLongerThanPruneTurnAge() []provider.Message {
 // fails with the exact production error ("net/http: nil Context").
 func TestCompressOlderMessagesSendsUsableContext(t *testing.T) {
 	p := &ctxProbeSummarizer{}
-	if _, err := compressOlderMessages(context.Background(), historyLongerThanPruneTurnAge(), p, "fake-model"); err != nil {
+	if _, _, err := compressOlderMessagesWithContext(context.Background(), historyLongerThanPruneTurnAge(), p, "fake-model", defaultKeepRecentTokens, false); err != nil {
 		t.Fatalf("compress: %v", err)
 	}
 	if p.requestErr != nil {
@@ -164,7 +164,7 @@ func TestCompressOlderMessagesPropagatesCallerContext(t *testing.T) {
 	cancel()
 
 	p := &ctxProbeSummarizer{}
-	if _, err := compressOlderMessages(ctx, historyLongerThanPruneTurnAge(), p, "fake-model"); err != nil {
+	if _, _, err := compressOlderMessagesWithContext(ctx, historyLongerThanPruneTurnAge(), p, "fake-model", defaultKeepRecentTokens, false); err != nil {
 		t.Fatalf("compress: %v", err)
 	}
 	if p.ctxErr != context.Canceled {
@@ -173,8 +173,8 @@ func TestCompressOlderMessagesPropagatesCallerContext(t *testing.T) {
 }
 
 // TestCompactMessagesThreadsCallerContextToEnd pins the OUTER seam the
-// two tests above can't see: CompactMessages must forward its own
-// caller's ctx across the CompactMessages→compressOlderMessages
+// two tests above can't see: CompactMessagesWithContext must forward its own
+// caller's ctx across the CompactMessagesWithContext→compressOlderMessagesWithContext
 // boundary. A regression that swaps in a fresh context.Background()
 // at that boundary would pass the inner tests but fail here, because
 // the pre-cancelled ctx would never reach the provider.
@@ -196,15 +196,31 @@ func TestCompactMessagesThreadsCallerContextToEnd(t *testing.T) {
 	cancel()
 
 	p := &ctxProbeSummarizer{}
-	result, err := CompactMessages(ctx, msgs, t.TempDir(), p, "fake-model")
+	result, err := CompactMessagesWithContext(ctx, msgs, t.TempDir(), p, "fake-model", CompactOptions{})
 	if err != nil {
-		t.Fatalf("CompactMessages: %v", err)
+		t.Fatalf("CompactMessagesWithContext: %v", err)
 	}
 	if result == nil || len(result.Messages) == 0 {
 		t.Fatal("expected a compaction result with messages")
 	}
 	if p.ctxErr != context.Canceled {
 		t.Errorf("provider saw ctx.Err()=%v, want context.Canceled — the caller's ctx was dropped at the CompactMessages boundary", p.ctxErr)
+	}
+}
+
+func TestEstimateTokensIncludesMultimodalParts(t *testing.T) {
+	text := strings.Repeat("x", 400)
+	messages := []provider.Message{{
+		Role: "user",
+		ContentParts: []provider.ContentPart{
+			{Type: "text", Text: text},
+			inlineImage("data:image/png;base64,AAAA"),
+		},
+	}}
+
+	want := len(text)/4 + estimatedInlineImageTokens
+	if got := EstimateTokens(messages); got != want {
+		t.Fatalf("EstimateTokens() = %d, want %d", got, want)
 	}
 }
 
@@ -310,7 +326,7 @@ func TestCompressOlderMessagesNeverStartsTailWithTool(t *testing.T) {
 	}
 
 	f := &fakeSummarizer{}
-	out, err := compressOlderMessages(context.Background(), msgs, f, "fake-model")
+	out, _, err := compressOlderMessages(msgs, f, "fake-model")
 	if err != nil {
 		t.Fatalf("compress: %v", err)
 	}

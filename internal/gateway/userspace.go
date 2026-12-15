@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,33 +27,33 @@ import (
 	"github.com/fastclaw-ai/fastclaw/internal/skills"
 	"github.com/fastclaw-ai/fastclaw/internal/store"
 	"github.com/fastclaw-ai/fastclaw/internal/usage"
+	"github.com/fastclaw-ai/fastclaw/internal/usermodels"
+	"github.com/fastclaw-ai/fastclaw/internal/users"
 	"github.com/fastclaw-ai/fastclaw/internal/workspace"
 )
 
-// loadAgentSkillEntries collects every agent-scope skills.entries row
-// owned by this user. Mirrors the same logic in the HTTP layer; kept
-// here so the runtime gateway never imports the setup handlers package.
-func loadAgentSkillEntries(ctx context.Context, st store.Store, userID string) (map[string]map[string]config.SkillEntryCfg, error) {
+// loadAgentSkillEntries collects the agent-scope skills.entries rows for
+// the given agents. Mirrors the same logic in the HTTP layer; kept here so
+// the runtime gateway never imports the setup handlers package. Callers
+// pass only the agents they are about to build: an on-demand UserSpace
+// must not issue one query per agent the account owns.
+func loadAgentSkillEntries(ctx context.Context, st store.Store, agentIDs []string) map[string]map[string]config.SkillEntryCfg {
 	if st == nil {
-		return nil, nil
-	}
-	agents, err := st.ListAgents(ctx, userID)
-	if err != nil {
-		return nil, err
+		return nil
 	}
 	out := map[string]map[string]config.SkillEntryCfg{}
-	for _, ar := range agents {
-		rec, err := st.GetConfigByName(ctx, store.KindSetting, "", ar.ID, "skills.entries")
+	for _, id := range agentIDs {
+		rec, err := st.GetConfigByName(ctx, store.KindSetting, "", id, "skills.entries")
 		if err != nil || rec == nil || len(rec.Data) == 0 {
 			continue
 		}
 		blob, _ := json.Marshal(rec.Data)
 		var entries map[string]config.SkillEntryCfg
 		if json.Unmarshal(blob, &entries) == nil && len(entries) > 0 {
-			out[ar.ID] = entries
+			out[id] = entries
 		}
 	}
-	return out, nil
+	return out
 }
 
 // ensureAgentHome idempotently creates the agent's local FS layout. Only
@@ -95,6 +98,7 @@ func globalSkillsDirPath() (string, error) {
 // but no executor available" to the user. Pulling the pool up to
 // gateway scope makes the borrow path the default for every UserSpace.
 func buildSystemSandboxPool(cfg config.SandboxCfg, ws workspace.Store) sandbox.ExecutorPool {
+	buildinfo.SetSandboxEnforceSetting(cfg.Enabled && cfg.Enforce)
 	if !cfg.Enabled {
 		return nil
 	}
@@ -131,7 +135,6 @@ func buildSystemSandboxPool(cfg config.SandboxCfg, ws workspace.Store) sandbox.E
 		inner = sandbox.NewBoxliteExecutorPool(
 			cfg.BoxliteURL,
 			cfg.BoxlitePrefix,
-			cfg.BoxliteClientID,
 			secret,
 			snapshot,
 			home,
@@ -261,17 +264,12 @@ func assembleConfig(ctx context.Context, st store.Store, userID, agentID string)
 	if err := scope.SettingInto(ctx, st, NSSkillsEntries, userID, agentID, &cfg.Skills.Entries); err != nil {
 		return nil, err
 	}
-	// Per-agent skill env overrides used to live in a single user-scope
-	// row keyed by agentID; they now persist as one scope=agent row each
-	// at name=skills.entries (same namespace, narrower scope). Collect
-	// every agent owned by this user — the agent runtime still wants
-	// the keyed-by-agent map shape via cfg.Skills.AgentEntries.
-	if userID != "" {
-		entries, err := loadAgentSkillEntries(ctx, st, userID)
-		if err != nil {
-			return nil, err
-		}
-		if len(entries) > 0 {
+	// Per-agent skill env overrides persist as one scope=agent row each
+	// at name=skills.entries. They are NOT collected here: loadUserSpace
+	// and EnsureAgent add the rows for exactly the agents they build, so
+	// assembling an account's config costs the same with 5 agents or 5000.
+	if agentID != "" {
+		if entries := loadAgentSkillEntries(ctx, st, []string{agentID}); len(entries) > 0 {
 			cfg.Skills.AgentEntries = entries
 		}
 	}
@@ -336,11 +334,81 @@ type UserSpace struct {
 	// lazy-built agents also gain the coding-agent preview tools. Nil
 	// when no runtime is configured.
 	ProjectRuntime *coderuntime.Manager
+	// AppOwnerUserID is set when this space belongs to an app_user (an
+	// end-user namespace minted for an API key). It names the account
+	// that owns the app — and therefore the agents the end-user talks to.
+	// Agents owned by that account are treated as the space's own agents
+	// rather than foreign ones (owner model/provider config always applies).
+	AppOwnerUserID string
+	// OnDemand is true when the account owns more agents than
+	// eagerAgentLimit. Only pinned agents are built at load; everything
+	// else is attached on first use and dropped again when idle.
+	OnDemand bool
+	// pinned lists agents that must stay loaded in an on-demand space:
+	// agents bound to IM channels and agents with enabled cron jobs.
+	pinned map[string]bool
 
 	mu sync.Mutex
 }
 
-// readUserScopeAgentDefaults reads the (user=X, agent='') agents.defaults
+// defaultEagerAgentLimit is how many owned agents a UserSpace builds
+// eagerly. Self-hosted installs and ordinary accounts stay well under
+// it and keep loading every agent up front; an app that provisions an
+// agent per end-user crosses it and switches to on-demand loading.
+const defaultEagerAgentLimit = 50
+
+// eagerAgentLimit returns the eager-load ceiling, overridable through
+// FASTCLAW_EAGER_AGENT_LIMIT (0 forces on-demand loading for everyone).
+func eagerAgentLimit() int {
+	if v := strings.TrimSpace(os.Getenv("FASTCLAW_EAGER_AGENT_LIMIT")); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return defaultEagerAgentLimit
+}
+
+// IsPinned reports whether agentID must stay loaded in this space.
+// pinned is fixed at load, so this takes no lock — it runs inside
+// Manager.EvictIdle, which holds the manager lock, and must not order
+// against sp.mu (EnsureAgent takes sp.mu, then the manager lock).
+func (sp *UserSpace) IsPinned(agentID string) bool {
+	if sp == nil {
+		return false
+	}
+	return sp.pinned[agentID]
+}
+
+// ownsAgent reports whether rec belongs to this space's account — either
+// directly or, for an app_user space, through the app owner.
+func (sp *UserSpace) ownsAgent(rec *store.AgentRecord) bool {
+	if rec == nil || rec.UserID == "" {
+		return false
+	}
+	return rec.UserID == sp.UserID || (sp.AppOwnerUserID != "" && rec.UserID == sp.AppOwnerUserID)
+}
+
+// EnsureOwnedAgent attaches agentID only when this space's account owns
+// it. Routing paths (cron, web chat targets) use it to load an on-demand
+// agent without opening a path to arbitrary foreign agents.
+func (sp *UserSpace) EnsureOwnedAgent(ctx context.Context, st store.Store, mb *bus.MessageBus, ws workspace.Store, agentID string) error {
+	if sp == nil || sp.Agents == nil || agentID == "" {
+		return fmt.Errorf("EnsureOwnedAgent: nil UserSpace or empty agent id")
+	}
+	if sp.Agents.AgentByID(agentID) != nil {
+		return nil
+	}
+	if st == nil {
+		return fmt.Errorf("EnsureOwnedAgent: store required")
+	}
+	rec, err := st.GetAgent(ctx, agentID)
+	if err != nil || rec == nil || !sp.ownsAgent(rec) {
+		return fmt.Errorf("EnsureOwnedAgent: agent %q not owned by %q", agentID, sp.UserID)
+	}
+	return sp.EnsureAgent(ctx, st, mb, ws, agentID)
+}
+
+// readUserScopeAgentDefaults reads the (user=X, agent=”) agents.defaults
 // row raw — distinct from assembleConfig, which merges system + user and
 // can't tell apart "user explicitly chose the system value" from "no
 // user-scope row at all". EnsureAgent uses this to detect a chatter's
@@ -497,7 +565,9 @@ func (sp *UserSpace) EnsureAgent(ctx context.Context, st store.Store, mb *bus.Me
 	// fall through the owner/agent overlays since the chatter doesn't
 	// have UI to set them per-agent.
 	chatterPin := readUserScopeAgentDefaults(ctx, st, sp.UserID)
-	isForeign := rec.UserID != "" && rec.UserID != sp.UserID
+	// An app_user's agents belong to the app owner; they are the space's
+	// own agents, not foreign ones, so the owner's config always applies.
+	isForeign := rec.UserID != "" && !sp.ownsAgent(rec)
 	// Default true when the key is absent — keep aligned with
 	// setup.agentShareModelConfig.
 	shareCfg := true
@@ -505,7 +575,10 @@ func (sp *UserSpace) EnsureAgent(ctx context.Context, st store.Store, mb *bus.Me
 		shareCfg = v
 	}
 	applyOwnerOverlays := !isForeign || shareCfg
-	if isForeign && applyOwnerOverlays {
+	// The owner's user-scope settings and providers aren't in this space's
+	// config whenever the space user isn't the owner — a foreign viewer,
+	// or an app's end-user (app_user) space running the app's agent.
+	if rec.UserID != "" && rec.UserID != sp.UserID && applyOwnerOverlays {
 		if ownerCfg, err := assembleConfig(ctx, st, rec.UserID, ""); err == nil && ownerCfg != nil {
 			ovr := ownerCfg.Agents.Defaults
 			if ovr.Model != "" {
@@ -551,6 +624,10 @@ func (sp *UserSpace) EnsureAgent(ctx context.Context, st store.Store, mb *bus.Me
 	if applyOwnerOverlays {
 		if ovr, ok := readAgentScopeDefaults(ctx, st, rc.ID); ok {
 			applyAgentDefaultsOverlay(&rc, ovr)
+			if ovr.WorkspaceHistory != nil {
+				v := *ovr.WorkspaceHistory
+				rc.WorkspaceHistory = &v
+			}
 		}
 	}
 	if chatterPin.Model != "" {
@@ -576,6 +653,9 @@ func (sp *UserSpace) EnsureAgent(ctx context.Context, st store.Store, mb *bus.Me
 				rc.Providers[k] = v
 			}
 		}
+	}
+	if err := usermodels.Apply(ctx, st, sp.UserID, &rc); err != nil {
+		return err
 	}
 	ensureAgentHome(rc)
 	if ws != nil {
@@ -626,6 +706,17 @@ func (sp *UserSpace) EnsureAgent(ctx context.Context, st store.Store, mb *bus.Me
 	if err := sp.Agents.AddAgentWithSkillsCfg(rc, sp.Provider, mb, skillsCfg); err != nil {
 		return fmt.Errorf("EnsureAgent: add agent: %w", err)
 	}
+	// Same per-agent tool chains (web_search, image_gen, …) the eager
+	// load path registers, so an on-demand agent has identical tools —
+	// with the owner's tool settings when the owner's config applies (an
+	// app's end user runs the app account's image_gen, like its models).
+	if ag := sp.Agents.AgentByID(rc.ID); ag != nil {
+		owner := ""
+		if rec.UserID != sp.UserID && applyOwnerOverlays {
+			owner = rec.UserID
+		}
+		registerAgentToolChains(toolConfigFor(ctx, st, sp.Config, owner, rc.ID), []*agent.Agent{ag})
+	}
 	if sp.SandboxPool != nil {
 		if ag := sp.Agents.AgentByID(rc.ID); ag != nil {
 			ag.SetSandboxPool(sp.SandboxPool)
@@ -653,9 +744,111 @@ func (sp *UserSpace) EnsureAgent(ctx context.Context, st store.Store, mb *bus.Me
 			registerHookPluginsForAgent(ctx, sp.PluginMgr, st, ag)
 		}
 	}
-	slog.Info("agent injected into foreign user space",
-		"caller", sp.UserID, "agent", rc.ID, "owner", rec.UserID)
+	if isForeign {
+		slog.Info("agent injected into foreign user space",
+			"caller", sp.UserID, "agent", rc.ID, "owner", rec.UserID)
+	} else {
+		slog.Info("agent loaded on demand", "user", sp.UserID, "agent", rc.ID)
+	}
 	return nil
+}
+
+// toolConfigFor is base (system → space user, already merged) with the
+// tool settings of the agent's owner (owner != "": the space user runs an
+// agent whose owner's config applies) and then of the agent itself laid
+// over it, category by category and provider by provider — the same
+// precedence as models: the most specific layer wins. Base is returned
+// as-is when there is nothing to add; it is never modified.
+func toolConfigFor(ctx context.Context, st store.Store, base *config.Config, owner, agentID string) *config.Config {
+	if st == nil || base == nil {
+		return base
+	}
+	type layer struct{ uid, aid string }
+	var layers []layer
+	if owner != "" {
+		layers = append(layers, layer{owner, ""})
+	}
+	if agentID != "" {
+		layers = append(layers, layer{"", agentID})
+		if owner != "" {
+			layers = append(layers, layer{owner, agentID})
+		}
+	}
+	var providers map[string]config.ToolProviderCfg
+	var tools map[string]config.ToolCategoryCfg
+	for _, l := range layers {
+		var p map[string]config.ToolProviderCfg
+		if readToolRow(ctx, st, NSToolProviders, l.uid, l.aid, &p) && len(p) > 0 {
+			if providers == nil {
+				providers = maps.Clone(base.ToolProviders)
+				if providers == nil {
+					providers = map[string]config.ToolProviderCfg{}
+				}
+			}
+			maps.Copy(providers, p)
+		}
+		var t map[string]config.ToolCategoryCfg
+		if readToolRow(ctx, st, NSToolCategories, l.uid, l.aid, &t) && len(t) > 0 {
+			if tools == nil {
+				tools = maps.Clone(base.Tools)
+				if tools == nil {
+					tools = map[string]config.ToolCategoryCfg{}
+				}
+			}
+			maps.Copy(tools, t)
+		}
+	}
+	if providers == nil && tools == nil {
+		return base
+	}
+	cp := *base
+	if providers != nil {
+		cp.ToolProviders = providers
+	}
+	if tools != nil {
+		cp.Tools = tools
+	}
+	return &cp
+}
+
+// readToolRow reads one layer's own row of a tool namespace (not merged).
+func readToolRow(ctx context.Context, st store.Store, ns, uid, aid string, dst any) bool {
+	rec, err := st.GetConfigByName(ctx, store.KindSetting, uid, aid, ns)
+	if err != nil || rec == nil || len(rec.Data) == 0 {
+		return false
+	}
+	blob, err := json.Marshal(rec.Data)
+	if err != nil {
+		return false
+	}
+	return json.Unmarshal(blob, dst) == nil
+}
+
+func overlayAgentDefaults(dst *config.AgentDefaults, ovr config.AgentDefaults) {
+	if ovr.Model != "" {
+		dst.Model = ovr.Model
+	}
+	if ovr.MaxTokens > 0 {
+		dst.MaxTokens = ovr.MaxTokens
+	}
+	if ovr.Temperature > 0 {
+		dst.Temperature = ovr.Temperature
+	}
+	if ovr.MaxToolIterations > 0 {
+		dst.MaxToolIterations = ovr.MaxToolIterations
+	}
+	if ovr.MaxParallelToolCalls > 0 {
+		dst.MaxParallelToolCalls = ovr.MaxParallelToolCalls
+	}
+	if ovr.Thinking != "" {
+		dst.Thinking = ovr.Thinking
+	}
+	if ovr.PolicyPreset != "" {
+		dst.PolicyPreset = ovr.PolicyPreset
+	}
+	if ovr.PromptMode != "" {
+		dst.PromptMode = ovr.PromptMode
+	}
 }
 
 // loadUserSpace builds a UserSpace by:
@@ -676,9 +869,38 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 	if st == nil {
 		return nil, fmt.Errorf("loadUserSpace: store required")
 	}
+	// An app_user belongs to a paying product account (OwnerUserID). Resolve
+	// the owner up front so the app_user's space inherits the account's
+	// user-scope providers and default agent settings (layer order:
+	// system → appOwner → appUser → agent), allowing private end-user agents
+	// to run on the product account's configured models out of the box.
+	appOwner, appExternalID := "", ""
+	if u, uerr := st.GetUser(ctx, userID); uerr == nil && u != nil && u.Role == users.RoleAppUser {
+		appOwner = u.OwnerUserID
+		appExternalID = u.ExternalID
+	}
+
 	cfg, err := assembleConfig(ctx, st, userID, "")
 	if err != nil {
 		return nil, fmt.Errorf("assemble config: %w", err)
+	}
+	if appOwner != "" {
+		if ownerProvs, perr := scope.UserScopeProviders(ctx, st, appOwner); perr == nil && len(ownerProvs) > 0 {
+			for k, v := range ownerProvs {
+				if cfg.Providers == nil {
+					cfg.Providers = make(map[string]config.ProviderConfig)
+				}
+				cfg.Providers[k] = v
+			}
+			// Re-apply any app_user-specific provider overrides on top.
+			if userProvs, uperr := scope.UserScopeProviders(ctx, st, userID); uperr == nil {
+				for k, v := range userProvs {
+					cfg.Providers[k] = v
+				}
+			}
+		}
+		overlayAgentDefaults(&cfg.Agents.Defaults, readUserScopeAgentDefaults(ctx, st, appOwner))
+		overlayAgentDefaults(&cfg.Agents.Defaults, readUserScopeAgentDefaults(ctx, st, userID))
 	}
 	config.LoadEnv().ApplyToConfig(cfg)
 	config.ApplyDefaults(cfg)
@@ -702,17 +924,38 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 	// agent identity (SOUL/IDENTITY/skills) is shared from the
 	// owner's row.
 
-	entries := make([]config.AgentEntry, 0, len(agentRecords))
-	for _, ar := range agentRecords {
-		entries = append(entries, config.AgentEntry{ID: ar.ID, UserID: ar.UserID, Name: ar.Name})
-	}
-
 	// Bindings used to live in their own kind=setting/name=bindings
 	// row. After the configs schema refactor, channel rows carry
 	// agent_id directly, so we synthesize Bindings from the channel
 	// table itself — every row whose agent_id == one of this user's
 	// owned agents contributes one Binding per Account in its data.
 	cfg.Bindings = append(cfg.Bindings, bindingsFromChannelRows(ctx, st, userID, agentRecords)...)
+
+	// Accounts with many agents (an app provisioning one per end-user)
+	// load on demand: only agents that must work with nobody watching —
+	// channel-bound or cron-scheduled — are built now. The rest attach
+	// via EnsureAgent on first use and are evicted when idle.
+	onDemand := len(agentRecords) > eagerAgentLimit()
+	var pinned map[string]bool
+	eager := agentRecords
+	if onDemand {
+		pinned = backgroundAgents(ctx, st, userID, cfg.Bindings)
+		eager = make([]store.AgentRecord, 0, len(pinned))
+		for _, ar := range agentRecords {
+			if pinned[ar.ID] {
+				eager = append(eager, ar)
+			}
+		}
+	}
+	entries := make([]config.AgentEntry, 0, len(eager))
+	eagerIDs := make([]string, 0, len(eager))
+	for _, ar := range eager {
+		entries = append(entries, config.AgentEntry{ID: ar.ID, UserID: ar.UserID, Name: ar.Name})
+		eagerIDs = append(eagerIDs, ar.ID)
+	}
+	if ae := loadAgentSkillEntries(ctx, st, eagerIDs); len(ae) > 0 {
+		cfg.Skills.AgentEntries = ae
+	}
 	resolved := config.ResolveAgents(cfg, entries)
 	for i := range resolved {
 		// Layer the agent-scope agents.defaults on top of the
@@ -748,6 +991,9 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 				rc.Providers[k] = v
 			}
 		}
+		if err := usermodels.Apply(ctx, st, userID, rc); err != nil {
+			return nil, err
+		}
 		ensureAgentHome(*rc)
 		if ws != nil {
 			if err := skills.HydrateSkillsDown(
@@ -768,6 +1014,9 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		}
 	}
 
+	// Assigned once the space is built; message_agent only runs during a
+	// turn, which is after that.
+	var space *UserSpace
 	managerOpts := []agent.ManagerOption{
 		agent.WithUserID(userID),
 		agent.WithGlobalSkillsCfg(cfg.Skills),
@@ -783,6 +1032,10 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		agent.WithToolAvailability(func(_ context.Context, agentID string) (map[string]bool, error) {
 			return agentToolAvailability(cfg, agentID), nil
 		}),
+		// message_agent's lookup, scoped to this space's owner.
+		agent.WithAgentResolver(messageAgentResolver(func() *UserSpace { return space }, st, mb, ws, userID, appOwner, appExternalID)),
+		agent.WithAgentLister(messageAgentLister(st, userID, appOwner, appExternalID)),
+		agent.WithEndUserConnectors(endUserConnectorGate(st, userID, appOwner, appExternalID)),
 	}
 	if ws != nil {
 		managerOpts = append(managerOpts, agent.WithWorkspaceStore(ws))
@@ -798,7 +1051,13 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		return nil, fmt.Errorf("create agent manager for user %q: %w", userID, err)
 	}
 
-	registerAgentToolChains(cfg, agentMgr.All())
+	if onDemand {
+		agentMgr.ClearDefaultAgent()
+	}
+
+	for _, ag := range agentMgr.All() {
+		registerAgentToolChains(toolConfigFor(ctx, st, cfg, "", ag.Name()), []*agent.Agent{ag})
+	}
 
 	pool := attachSandboxToAgents(systemSandboxPool, userID, resolved, agentMgr)
 
@@ -821,9 +1080,14 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		}
 	}
 
-	slog.Info("loaded user space", "user", userID, "agents", agentMgr.Names())
+	if onDemand {
+		slog.Info("loaded user space (on-demand agents)", "user", userID,
+			"owned", len(agentRecords), "pinned", agentMgr.Names())
+	} else {
+		slog.Info("loaded user space", "user", userID, "agents", agentMgr.Names())
+	}
 
-	return &UserSpace{
+	space = &UserSpace{
 		UserID:         userID,
 		Config:         cfg,
 		Provider:       prov,
@@ -831,7 +1095,11 @@ func loadUserSpace(ctx context.Context, userID string, mb *bus.MessageBus, st st
 		SandboxPool:    pool,
 		PluginMgr:      pluginMgr,
 		ProjectRuntime: projectRuntime,
-	}, nil
+		AppOwnerUserID: appOwner,
+		OnDemand:       onDemand,
+		pinned:         pinned,
+	}
+	return space, nil
 }
 
 // registerHookPluginsForAgent walks every running hook-type plugin
@@ -1073,6 +1341,15 @@ func (r *userSpaceRegistry) evictIdle() int {
 			evicted++
 			slog.Info("evicted idle user space", "user", uid,
 				"idle", time.Since(e.lastUsed).Round(time.Second))
+			continue
+		}
+		// A busy on-demand space stays loaded, but agents in it that
+		// nobody has used for idleTTL are dropped; pinned (channel /
+		// cron) agents are never dropped.
+		if sp := e.space; sp != nil && sp.OnDemand && sp.Agents != nil {
+			if ids := sp.Agents.EvictIdle(cutoff, sp.IsPinned); len(ids) > 0 {
+				slog.Info("evicted idle on-demand agents", "user", uid, "agents", ids)
+			}
 		}
 	}
 	return evicted
@@ -1107,7 +1384,7 @@ func (r *userSpaceRegistry) startEvictor(ctx context.Context) {
 // per Account.
 //
 // Pulls rows from three ownership corners this user can route:
-//   - (user_id='', agent_id=Y): the agent's "official" rows for any
+//   - (user_id=”, agent_id=Y): the agent's "official" rows for any
 //     agent Y the user owns (legacy / pre-refactor data)
 //   - (user_id=userID, agent_id=Y) where user owns Y: this user's
 //     bindings on their own agent (the normal post-refactor pattern)
@@ -1250,4 +1527,193 @@ func expandChannelBindings(rows []store.ConfigRecord, agentID string) []config.B
 		}
 	}
 	return out
+}
+
+// backgroundAgents returns the agents that must keep working while no
+// client is connected: agents bound to an IM channel and agents with an
+// enabled cron job. An on-demand UserSpace builds these at load and never
+// evicts them, so a restart doesn't leave a bot silent until someone
+// happens to open its chat.
+func backgroundAgents(ctx context.Context, st store.Store, userID string, bindings []config.Binding) map[string]bool {
+	out := map[string]bool{}
+	for _, b := range bindings {
+		if b.AgentID != "" {
+			out[b.AgentID] = true
+		}
+	}
+	if st != nil {
+		if jobs, err := st.ListCronJobsByOwner(ctx, userID); err == nil {
+			for _, j := range jobs {
+				if j.Enabled && j.AgentID != "" {
+					out[j.AgentID] = true
+				}
+			}
+		} else {
+			slog.Warn("list cron jobs for pinning failed", "user", userID, "error", err)
+		}
+	}
+	return out
+}
+
+// messageAgentResolver is message_agent's lookup for the space of userID:
+// another agent by id or display name, loaded on demand (agents may be
+// evicted when idle).
+//
+// In a plain account space the target is owned by userID. In an end
+// user's (app_user, appOwner != "") space the caller is one of the end
+// user's own agents or one of the account's agents running for them, and
+// the target is one the end user may reach: the account's agents the
+// product marked public to its end users or as this end user's
+// (store.AgentReachableByEndUser, keyed by externalID, their
+// X-Fastclaw-End-User value), plus — for the end user's own agents only —
+// their other own agents. Never another end user's private agents, and an
+// account agent never reaches the end user's own private agents.
+func messageAgentResolver(space func() *UserSpace, st store.Store, mb *bus.MessageBus, ws workspace.Store, userID, appOwner, externalID string) agent.AgentResolver {
+	return func(ctx context.Context, callerOwner, ref string) (*agent.Agent, error) {
+		sp := space()
+		if sp == nil {
+			return nil, fmt.Errorf("user space is still loading")
+		}
+		if callerOwner != userID && (appOwner == "" || callerOwner != appOwner) {
+			return nil, fmt.Errorf("no agent named %q exists", ref)
+		}
+		id, err := resolveReachableAgentRef(ctx, st, userID, appOwner, externalID, callerOwner == userID, ref)
+		if err != nil {
+			return nil, err
+		}
+		if err := sp.EnsureOwnedAgent(ctx, st, mb, ws, id); err != nil {
+			return nil, err
+		}
+		if ag := sp.Agents.AgentByID(id); ag != nil {
+			return ag, nil
+		}
+		return nil, fmt.Errorf("agent %q is not available", ref)
+	}
+}
+
+// messageAgentLister is message_agent's roster for the space of userID:
+// what messageAgentResolver would resolve for a caller owned by
+// callerOwner, the end user's own agents first (their own private agents,
+// then the account's agents marked as theirs, then the public ones).
+func messageAgentLister(st store.Store, userID, appOwner, externalID string) agent.AgentLister {
+	return func(ctx context.Context, callerOwner string) ([]agent.AgentBrief, error) {
+		if st == nil {
+			return nil, nil
+		}
+		if callerOwner != userID && (appOwner == "" || callerOwner != appOwner) {
+			return nil, nil
+		}
+		recs, err := reachableAgents(ctx, st, userID, appOwner, externalID, callerOwner == userID)
+		if err != nil {
+			return nil, err
+		}
+		rank := func(rec *store.AgentRecord) int {
+			switch {
+			case rec.UserID == userID:
+				return 0
+			case externalID != "" && store.AgentEndUserOwner(rec) == externalID:
+				return 1
+			default:
+				return 2
+			}
+		}
+		sort.SliceStable(recs, func(i, j int) bool { return rank(&recs[i]) < rank(&recs[j]) })
+		out := make([]agent.AgentBrief, 0, len(recs))
+		for _, rec := range recs {
+			desc, _ := rec.Config["description"].(string)
+			out = append(out, agent.AgentBrief{ID: rec.ID, Name: rec.Name, Description: desc})
+		}
+		return out, nil
+	}
+}
+
+// reachableAgents lists the agents message_agent may reach in the space
+// of userID (see messageAgentResolver).
+// ownAgents: include userID's own agents (false for an account agent
+// calling from an end user's space).
+func reachableAgents(ctx context.Context, st store.Store, userID, appOwner, externalID string, ownAgents bool) ([]store.AgentRecord, error) {
+	var recs []store.AgentRecord
+	if ownAgents || appOwner == "" {
+		own, err := st.ListAgents(ctx, userID)
+		if err != nil {
+			return nil, err
+		}
+		recs = own
+	}
+	if appOwner == "" {
+		return recs, nil
+	}
+	shared, err := st.ListAgents(ctx, appOwner)
+	if err != nil {
+		return nil, err
+	}
+	for i := range shared {
+		if store.AgentReachableByEndUser(&shared[i], externalID) {
+			recs = append(recs, shared[i])
+		}
+	}
+	return recs, nil
+}
+
+// resolveReachableAgentRef maps a message_agent target — an agent id or a
+// case-insensitive display name — to the id of an agent the space may
+// reach. The error for an unknown name lists the reachable ones, so the
+// model can retry with a real name instead of guessing.
+func resolveReachableAgentRef(ctx context.Context, st store.Store, userID, appOwner, externalID string, ownAgents bool, ref string) (string, error) {
+	if st == nil {
+		return "", fmt.Errorf("agent lookup unavailable")
+	}
+	recs, err := reachableAgents(ctx, st, userID, appOwner, externalID, ownAgents)
+	if err != nil {
+		return "", err
+	}
+	ref = strings.TrimSpace(ref)
+	for _, rec := range recs {
+		if rec.ID == ref {
+			return rec.ID, nil
+		}
+	}
+	match := ""
+	for _, rec := range recs {
+		if strings.EqualFold(strings.TrimSpace(rec.Name), ref) {
+			if match != "" {
+				return "", fmt.Errorf("more than one agent is named %q; use its id", ref)
+			}
+			match = rec.ID
+		}
+	}
+	if match == "" {
+		names := make([]string, 0, len(recs))
+		for _, rec := range recs {
+			if len(names) == 30 {
+				break
+			}
+			names = append(names, rec.Name)
+		}
+		if len(names) == 0 {
+			return "", fmt.Errorf("no agent named %q exists, and there are no other agents to message", ref)
+		}
+		return "", fmt.Errorf("no agent named %q exists. Agents you can message: %s", ref, strings.Join(names, ", "))
+	}
+	return match, nil
+}
+
+// endUserConnectorGate lets an app's end user (this space: userID, known
+// to the app as externalID) use their own connected accounts — and the
+// custom MCP servers an agent offers, with their own sign-in — on any of
+// the app's agents (and on their own), in their own 1:1 chat. Whoever
+// made an agent picks what it offers; each person authorizes their own
+// accounts. Not on another account's agents. Nil outside an end user's
+// space.
+func endUserConnectorGate(st store.Store, userID, appOwner, externalID string) agent.EndUserConnectorGate {
+	if st == nil || appOwner == "" || strings.TrimSpace(externalID) == "" {
+		return nil
+	}
+	return func(ctx context.Context, agentID, chatterUID string) bool {
+		if chatterUID != userID || agentID == "" {
+			return false
+		}
+		rec, err := st.GetAgent(ctx, agentID)
+		return err == nil && rec != nil && (rec.UserID == appOwner || rec.UserID == userID)
+	}
 }

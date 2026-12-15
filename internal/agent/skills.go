@@ -122,6 +122,19 @@ type SkillsLoader struct {
 	// other agent they chat with. Empty disables this layer (legacy /
 	// single-user installs that pre-date per-user skills).
 	userID string
+	// ownerID is the account that owns the agent (agents.user_id). Its
+	// personal skills are the product's skills: an app's account (e.g. the
+	// one a product's agents all belong to) adds skills there and every
+	// chatter of its agents gets them. Empty, or the chatter themself,
+	// disables this layer.
+	ownerID string
+	// sandboxed is set when commands never run on this host (enforced
+	// sandbox deploys). The host's PATH then says nothing about a skill's
+	// required binaries (a slim server image has no python3 while the
+	// sandbox does), so those checks are skipped. It follows the deploy
+	// mode, not the agent's own sandbox flag: hosted agents get the
+	// sandbox pool after they're built, whatever that flag says.
+	sandboxed bool
 }
 
 // NewSkillsLoader creates a new skills loader.
@@ -159,8 +172,48 @@ func (sl *SkillsLoader) WithUserID(userID string) *SkillsLoader {
 	return sl
 }
 
+// WithOwnerID enables the agent owner's skill layer (the product's skills,
+// ~/.fastclaw/users/<owner>/skills). Precedence: chatter > agent > owner >
+// team > global.
+func (sl *SkillsLoader) WithOwnerID(ownerID string) *SkillsLoader {
+	sl.ownerID = ownerID
+	return sl
+}
+
+// ownerSkillsDir is the owner's skills dir, or "" when the layer is off.
+func (sl *SkillsLoader) ownerSkillsDir() string {
+	if sl.ownerID == "" || sl.ownerID == sl.userID || !SafeSkillOwnerID(sl.ownerID) {
+		return ""
+	}
+	base := fastclawBaseDir()
+	if base == "" {
+		return ""
+	}
+	return filepath.Join(base, "users", sl.ownerID, "skills")
+}
+
+// SafeSkillOwnerID: a user id that is safe to join into a path.
+func SafeSkillOwnerID(id string) bool {
+	if id == "" || len(id) > 64 {
+		return false
+	}
+	for _, r := range id {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// WithSandbox marks the agent's commands as running in the sandbox, so
+// skills aren't gated on binaries missing from this host.
+func (sl *SkillsLoader) WithSandbox(enforced bool) *SkillsLoader {
+	sl.sandboxed = enforced
+	return sl
+}
+
 // LoadSkills discovers skills from all layers and returns them merged.
-// Precedence: agent workspace > user installed > managed > extra dirs.
+// Precedence: chatter > agent > owner (the product) > team > global > extra dirs.
 func (sl *SkillsLoader) LoadSkills() []Skill {
 	// Mirror object-store skills to the local filesystem so a skill
 	// uploaded to OSS (or installed on another replica) is visible here
@@ -185,6 +238,11 @@ func (sl *SkillsLoader) LoadSkills() []Skill {
 		// uses, isolated from other chatters. Lets utility skills the
 		// user sinks on agent A be available on agent B without
 		// polluting the agent owner's official skill set.
+		if ownerDir := sl.ownerSkillsDir(); ownerDir != "" {
+			if err := skills.HydrateSkillsDown(ctx, sl.workspaceStore, skills.UserSkillOwner(sl.ownerID), ownerDir); err != nil {
+				slog.Warn("owner skill hydrate failed", "owner", sl.ownerID, "error", err)
+			}
+		}
 		if userDir := sl.userSkillsDir(); userDir != "" {
 			owner := skills.UserSkillOwner(sl.userID)
 			if err := skills.HydrateSkillsDown(ctx, sl.workspaceStore, owner, userDir); err != nil {
@@ -249,10 +307,28 @@ func (sl *SkillsLoader) LoadSkills() []Skill {
 		}
 	}
 
-	// Layer 1.3: per-user skills (this chatter's personal bucket).
-	// Sits below agent (owner-curated) so an agent's official skill
-	// can override a user's same-named utility, but above team / host
-	// so the user's own skills always trump generic installs.
+	// Layer 1.4: the agent owner's skills — the product's own.
+	if ownerDir := sl.ownerSkillsDir(); ownerDir != "" {
+		for name, skill := range discoverSkillsEnhanced(ownerDir, "owner") {
+			if !disabled[name] {
+				skillsMap[name] = skill
+			}
+		}
+	}
+
+	// Layer 1.2: agent workspace skills
+	agentSkillsDir := filepath.Join(sl.agentDir, "skills")
+	for name, skill := range discoverSkillsEnhanced(agentSkillsDir, "agent") {
+		if !disabled[name] {
+			skillsMap[name] = skill
+		}
+	}
+
+	// Layer 1 (highest): the chatter's own skills. They apply to that
+	// person's conversations only, so letting them override the rest
+	// changes nothing for anyone else. Keys and the sandbox's /skills
+	// never come from this layer (see sandbox.skillDirsForAgent), so a
+	// same-named personal skill replaces only the instructions.
 	if userDir := sl.userSkillsDir(); userDir != "" {
 		for name, skill := range discoverSkillsEnhanced(userDir, "personal") {
 			if !disabled[name] {
@@ -261,19 +337,14 @@ func (sl *SkillsLoader) LoadSkills() []Skill {
 		}
 	}
 
-	// Layer 1 (highest): agent workspace skills
-	agentSkillsDir := filepath.Join(sl.agentDir, "skills")
-	for name, skill := range discoverSkillsEnhanced(agentSkillsDir, "agent") {
-		if !disabled[name] {
-			skillsMap[name] = skill
-		}
-	}
-
 	// Keep gated skills visible in the catalog so the agent can explain
 	// missing credentials or platform support instead of claiming the skill
 	// is not installed.
 	result := make([]Skill, 0, len(skillsMap))
 	for _, s := range skillsMap {
+		if sl.sandboxed {
+			s.Gated, s.GateReason = checkGating(s.Metadata, false)
+		}
 		if s.Gated {
 			slog.Debug("skill gated", "name", s.Name, "reason", s.GateReason)
 		}
@@ -391,6 +462,8 @@ func firstSentence(s string) string {
 const skillsDirective = `<skill_usage_rules>
 The skills listed below are pre-installed for this agent. Only the catalog is always in context. Before using a skill, call the "load_skill" tool with its name to load the full SKILL.md instructions, then follow those instructions exactly. If an always-loaded skill is included inline below, you may use those inline instructions directly.
 
+A skill's configured secrets (API keys such as FAL_KEY) are injected only into commands that run its scripts under /skills/<name>/, so ` + "`env`" + ` or ` + "`echo $KEY`" + ` in any other command never shows them. Run a skill's script by its full path ("python /skills/<name>/scripts/x.py", not cd and a relative path) or it gets no keys. Reading the skill's files is free and gets none. Don't check for the keys first: run the skill's script, and only if it reports a missing key, tell the user to configure it in the skill's settings.
+
 The sandbox image already has: python3 + pip, uv + uvx, node + npm + npx, the camoufox-cli anti-detect browser (run as ` + "`camoufox-cli open <url>`" + ` then ` + "`camoufox-cli snapshot -i`" + ` for refs; Camoufox/Firefox is pre-downloaded), git, curl, requests / pillow / beautifulsoup4 / lxml. DO NOT reinstall any of these — wasted tool calls and timeouts. If you see "command not found", check the spelling before reaching for npm/pip.
 
 HTML preview: when the user asks to see / preview a web artifact, write the final HTML into the workspace and tell them the filename — the chat UI auto-renders .html files in a sandboxed iframe (CSS, JS, images, fonts work; cross-origin fetch from null origin does not). For source projects with a package.json (React, Vue, Vite, Next, …), run the project's build first (` + "`pnpm i && pnpm build`" + ` or the documented command) and point at the resulting ` + "`dist/index.html`" + ` (or equivalent). Live dev servers (` + "`vite dev`" + `, ` + "`next dev`" + `, ` + "`npm run dev`" + `) started by hand via exec are NOT reachable from the browser — do not start them that way; they will hang and waste turns. EXCEPTION: if a ` + "`start_app_preview`" + ` tool is listed for you, USE IT for web-app projects (anything with a package.json) — it boots the dev server in a managed runtime and returns a live preview URL that hot-reloads as you edit files, so you do NOT need ` + "`pnpm build`" + ` or the dist/index.html route. Call it once early, then just edit files.
@@ -414,6 +487,21 @@ func (sl *SkillsLoader) SkillEnvVars(skillName string) map[string]string {
 	// agent just to keep the same defaults).
 	var entry config.SkillEntryCfg
 	var found bool
+	// A creator skill (uploaded for the agent by the person who made it)
+	// gets the keys its creator set for this agent, and nothing else: not
+	// the deployment's, whatever its name.
+	if sl.IsCreatorSkill(skillName) {
+		if agentMap, ok := sl.globalCfg.AgentEntries[sl.agentID]; ok && sl.agentID != "" {
+			if e, ok := agentMap[skillName]; ok && len(e.Env) > 0 {
+				env := make(map[string]string, len(e.Env))
+				for k, v := range e.Env {
+					env[k] = v
+				}
+				return env
+			}
+		}
+		return nil
+	}
 	if sl.agentID != "" {
 		if agentMap, ok := sl.globalCfg.AgentEntries[sl.agentID]; ok {
 			if e, ok := agentMap[skillName]; ok && (e.APIKey != "" || len(e.Env) > 0) {
@@ -440,23 +528,42 @@ func (sl *SkillsLoader) SkillEnvVars(skillName string) map[string]string {
 		env[k] = v
 	}
 	// If apiKey is set and the skill has a primaryEnv, inject it
-	if entry.APIKey != "" {
+	if entry.APIKey != "" && skillName != "" && skillName != "." && skillName != ".." && !strings.ContainsAny(skillName, `/\`) {
 		// Find the skill to get primaryEnv
 		// This is a convenience — the skill's primaryEnv tells us which env var the apiKey maps to
 		for _, dir := range sl.allSkillDirs() {
-			skillDir := filepath.Join(dir, skillName)
-			fm := parseFrontmatter(filepath.Join(skillDir, "SKILL.md"))
-			if fm != nil && fm.Metadata.Kind == yaml.MappingNode {
-				meta := parseMetadata(&fm.Metadata)
-				if meta != nil && meta.Meta() != nil && meta.Meta().PrimaryEnv != "" {
-					env[meta.Meta().PrimaryEnv] = entry.APIKey
-					break
+			if data, ok := readSkillMDNoSymlink(dir, skillName); ok {
+				fm := parseFrontmatterFromBytes(data)
+				if fm != nil && fm.Metadata.Kind == yaml.MappingNode {
+					meta := parseMetadata(&fm.Metadata)
+					if meta != nil && meta.Meta() != nil && meta.Meta().PrimaryEnv != "" {
+						env[meta.Meta().PrimaryEnv] = entry.APIKey
+						break
+					}
 				}
 			}
 		}
 	}
 	return env
 }
+
+// CreatorSkillMarker marks a skill in an agent's own layer that the
+// agent's creator uploaded (setup handlers_creator_skills.go). Such a
+// skill is given only the keys its creator set.
+const CreatorSkillMarker = ".fastclaw-creator"
+
+// IsCreatorSkill reports whether the agent's own copy of name, the one its
+// sandbox runs, is a creator skill.
+func (sl *SkillsLoader) IsCreatorSkill(name string) bool {
+	if name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." || sl.agentDir == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(sl.agentDir, "skills", name, CreatorSkillMarker))
+	return err == nil
+}
+
+// ManagedSkillsDir is the deployment's managed skills folder.
+func ManagedSkillsDir() string { return fastclawManagedDir() }
 
 // AllSkillDirs returns all skill directories in precedence order.
 func (sl *SkillsLoader) AllSkillDirs() []string {
@@ -465,12 +572,15 @@ func (sl *SkillsLoader) AllSkillDirs() []string {
 
 func (sl *SkillsLoader) allSkillDirs() []string {
 	var dirs []string
-	dirs = append(dirs, filepath.Join(sl.agentDir, "skills"))
-	if sl.teamDir != "" {
-		dirs = append(dirs, filepath.Join(sl.teamDir, "skills"))
-	}
 	if userDir := sl.userSkillsDir(); userDir != "" {
 		dirs = append(dirs, userDir)
+	}
+	dirs = append(dirs, filepath.Join(sl.agentDir, "skills"))
+	if ownerDir := sl.ownerSkillsDir(); ownerDir != "" {
+		dirs = append(dirs, ownerDir)
+	}
+	if sl.teamDir != "" {
+		dirs = append(dirs, filepath.Join(sl.teamDir, "skills"))
 	}
 	dirs = append(dirs, filepath.Join(sl.homeDir, "skills"))
 	dirs = append(dirs, fastclawManagedDir())
@@ -509,6 +619,36 @@ func userSkillsRootDir(userID string) string {
 	return filepath.Join(base, "users", userID)
 }
 
+// readSkillMDNoSymlink reads `<dir>/<skillName>/SKILL.md` through an os.Root
+// anchored at dir, rejecting symlinks for either the skill folder or SKILL.md.
+// This prevents a sandbox container with RW access to a user's skills folder
+// from planting a symlink to exfiltrate host files into the skill catalog.
+func readSkillMDNoSymlink(dir, skillName string) ([]byte, bool) {
+	if dir == "" || skillName == "" || skillName == "." || skillName == ".." || strings.ContainsAny(skillName, `/\`) {
+		return nil, false
+	}
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, false
+	}
+	defer dirRoot.Close()
+
+	info, err := dirRoot.Lstat(skillName)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, false
+	}
+	rel := filepath.Join(skillName, "SKILL.md")
+	finfo, err := dirRoot.Lstat(rel)
+	if err != nil || finfo.Mode()&os.ModeSymlink != 0 || !finfo.Mode().IsRegular() {
+		return nil, false
+	}
+	data, err := dirRoot.ReadFile(rel)
+	if err != nil {
+		return nil, false
+	}
+	return data, true
+}
+
 // discoverSkillsEnhanced scans a directory for skill subdirectories with SKILL.md,
 // parses frontmatter, and applies gating. It deliberately does not keep the
 // full SKILL.md body in memory for default skills; the model loads that body
@@ -522,13 +662,12 @@ func discoverSkillsEnhanced(dir string, layer string) map[string]Skill {
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
 			continue
 		}
 		skillDir := filepath.Join(dir, entry.Name())
-		skillFile := filepath.Join(skillDir, "SKILL.md")
-		data, err := os.ReadFile(skillFile)
-		if err != nil {
+		data, ok := readSkillMDNoSymlink(dir, entry.Name())
+		if !ok {
 			continue
 		}
 
@@ -546,7 +685,7 @@ func discoverSkillsEnhanced(dir string, layer string) map[string]Skill {
 		}
 
 		// Apply gating
-		gated, gateReason := checkGating(meta)
+		gated, gateReason := checkGating(meta, true)
 
 		name := entry.Name()
 		if fm != nil && fm.Name != "" {
@@ -569,7 +708,16 @@ func discoverSkillsEnhanced(dir string, layer string) map[string]Skill {
 }
 
 func loadSkillContent(skillDir string) string {
-	data, err := os.ReadFile(filepath.Join(skillDir, "SKILL.md"))
+	dirRoot, err := os.OpenRoot(skillDir)
+	if err != nil {
+		return ""
+	}
+	defer dirRoot.Close()
+	info, err := dirRoot.Lstat("SKILL.md")
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, err := dirRoot.ReadFile("SKILL.md")
 	if err != nil {
 		return ""
 	}
@@ -716,7 +864,9 @@ func convertYAMLToJSON(v interface{}) interface{} {
 
 // checkGating validates whether a skill's requirements are met.
 // Returns (gated, reason). gated=true means the skill should be skipped.
-func checkGating(meta *SkillMetadata) (bool, string) {
+// hostBins checks required binaries on this host's PATH; it is false when
+// commands run in the sandbox instead.
+func checkGating(meta *SkillMetadata, hostBins bool) (bool, string) {
 	if meta == nil || meta.Meta() == nil {
 		return false, ""
 	}
@@ -745,24 +895,25 @@ func checkGating(meta *SkillMetadata) (bool, string) {
 		return false, ""
 	}
 
-	// Check required binaries
-	for _, bin := range oc.Requires.Bins {
-		if _, err := exec.LookPath(bin); err != nil {
-			return true, fmt.Sprintf("required binary %q not found on PATH", bin)
-		}
-	}
-
-	// Check anyBins (at least one must exist)
-	if len(oc.Requires.AnyBins) > 0 {
-		found := false
-		for _, bin := range oc.Requires.AnyBins {
-			if _, err := exec.LookPath(bin); err == nil {
-				found = true
-				break
+	// Check required binaries (only on the host that runs the commands)
+	if hostBins {
+		for _, bin := range oc.Requires.Bins {
+			if _, err := exec.LookPath(bin); err != nil {
+				return true, fmt.Sprintf("required binary %q not found on PATH", bin)
 			}
 		}
-		if !found {
-			return true, fmt.Sprintf("none of required binaries %v found on PATH", oc.Requires.AnyBins)
+		// anyBins: at least one must exist
+		if len(oc.Requires.AnyBins) > 0 {
+			found := false
+			for _, bin := range oc.Requires.AnyBins {
+				if _, err := exec.LookPath(bin); err == nil {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return true, fmt.Sprintf("none of required binaries %v found on PATH", oc.Requires.AnyBins)
+			}
 		}
 	}
 
